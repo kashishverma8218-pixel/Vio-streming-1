@@ -1,0 +1,992 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account profile and authentication details",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Unique authentication UID" },
+        "email": { "type": "string", "description": "User email address" },
+        "displayName": { "type": "string", "description": "Full display name" },
+        "handle": { "type": "string", "description": "Unique username handle e.g. @creator" },
+        "photoURL": { "type": "string", "description": "Profile avatar image URL" },
+        "bannerURL": { "type": "string", "description": "Channel header banner image URL" },
+        "bio": { "type": "string", "description": "User bio or channel description" },
+        "subscribersCount": { "type": "number", "description": "Total subscriber count" },
+        "blockedChannelIds": { "type": "array", "items": { "type": "string" }, "description": "Blocked creator channel IDs" },
+        "role": { "type": "string", "description": "User role: user, creator, admin" },
+        "payoutProfile": { "type": "object", "description": "Private creator payout destination profile" },
+        "createdAt": { "type": "number", "description": "Account creation timestamp" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp" }
+      },
+      "required": ["uid", "email"]
+    },
+    "Video": {
+      "title": "Video",
+      "description": "Video document record with streaming qualities and metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique video ID" },
+        "ownerId": { "type": "string", "description": "Creator user UID" },
+        "userId": { "type": "string", "description": "Owner user UID alias" },
+        "title": { "type": "string", "description": "Video title" },
+        "description": { "type": "string", "description": "Video description" },
+        "url": { "type": "string", "description": "Primary stream URL" },
+        "poster": { "type": "string", "description": "Video thumbnail poster" },
+        "publishedAt": { "type": "string", "description": "Display publish label" },
+        "duration": { "type": "number", "description": "Video duration in seconds" },
+        "category": { "type": "string", "description": "Content category" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "List of video tags" },
+        "views": { "type": "number", "description": "View counter" },
+        "likes": { "type": "number", "description": "Like counter" },
+        "dislikes": { "type": "number", "description": "Dislike counter" },
+        "isTrending": { "type": "boolean", "description": "Admin-controlled trending flag" },
+        "hideLikes": { "type": "boolean", "description": "Whether like count is hidden" },
+        "commentsControl": { "type": "string", "description": "allow_all, hold_inappropriate, hold_all, disabled" },
+        "ageRestricted": { "type": "boolean", "description": "Age restriction flag" },
+        "status": { "type": "string", "description": "published, draft, unlisted, archived" },
+        "visibility": { "type": "string", "description": "public, unlisted, private" },
+        "channelId": { "type": "string", "description": "Channel identifier" },
+        "language": { "type": "string", "description": "Spoken or primary video language" },
+        "monetizationEnabled": { "type": "boolean", "description": "Whether creator monetization is active for this video" },
+        "filterStyle": { "type": "string", "description": "CSS color/filter preset applied to video" },
+        "filterPreset": { "type": "string", "description": "Filter preset name" },
+        "uploaderId": { "type": "string", "description": "Uploader user UID" },
+        "trimStart": { "type": "number", "description": "Trim start offset in seconds" },
+        "trimEnd": { "type": "number", "description": "Trim end offset in seconds" },
+        "cropAspect": { "type": "string", "description": "Selected crop/aspect ratio framing" },
+        "cropFit": { "type": "string", "description": "contain or cover crop mode" },
+        "isMutedAudio": { "type": "boolean", "description": "Whether original audio is muted by creator" },
+        "sourceObjectPath": { "type": "string", "description": "Owner-scoped GCS source object path" },
+        "storagePath": { "type": "string", "description": "Firebase Storage path for video file" },
+        "thumbnailStoragePath": { "type": "string", "description": "Firebase Storage path for thumbnail file" },
+        "hlsOutputPrefix": { "type": "string", "description": "Owner-scoped GCS HLS output prefix" },
+        "hlsManifestUrl": { "type": "string", "description": "Adaptive HLS manifest URL" },
+        "transcodingStatus": { "type": "string", "description": "pending, processing, ready, failed" },
+        "transcodingError": { "type": "string", "description": "Transcoder failure reason if failed" },
+        "streamQualities": { "type": "array", "description": "Adaptive bitrate rendition metadata" },
+        "backupStreams": { "type": "array", "items": { "type": "string" }, "description": "Backup stream URLs" },
+        "sourceWidth": { "type": "number", "description": "Source video width in px" },
+        "sourceHeight": { "type": "number", "description": "Source video height in px" },
+        "hashtags": { "type": "array", "items": { "type": "string" }, "description": "List of hashtags" },
+        "createdAt": { "type": "number", "description": "Upload timestamp" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp" }
+      },
+      "required": ["id", "ownerId", "title", "url"]
+    },
+    "Reel": {
+      "title": "Reel",
+      "description": "Vertical short video document",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique reel ID" },
+        "ownerId": { "type": "string", "description": "Creator user UID" },
+        "userId": { "type": "string", "description": "Owner user UID alias" },
+        "title": { "type": "string", "description": "Reel caption / title" },
+        "description": { "type": "string", "description": "Reel description" },
+        "videoUrl": { "type": "string", "description": "Vertical video stream URL" },
+        "poster": { "type": "string", "description": "Reel poster thumbnail" },
+        "duration": { "type": "number", "description": "Duration in seconds" },
+        "audioTrack": { "type": "string", "description": "Background audio track name" },
+        "audioArtist": { "type": "string", "description": "Background audio artist" },
+        "channelId": { "type": "string", "description": "Channel identifier" },
+        "views": { "type": "number", "description": "View counter" },
+        "likes": { "type": "number", "description": "Like counter" },
+        "dislikes": { "type": "number", "description": "Dislike counter" },
+        "commentsCount": { "type": "number", "description": "Comments counter" },
+        "sharesCount": { "type": "number", "description": "Share counter" },
+        "lastCommentId": { "type": "string", "description": "Last atomic comment ID linked to commentsCount" },
+        "isTrending": { "type": "boolean", "description": "Admin-controlled trending flag" },
+        "status": { "type": "string", "description": "published, draft, unlisted, archived" },
+        "visibility": { "type": "string", "description": "public, unlisted, private" },
+        "category": { "type": "string", "description": "Content category e.g. Gaming" },
+        "language": { "type": "string", "description": "Primary reel language" },
+        "monetizationEnabled": { "type": "boolean", "description": "Whether creator monetization is active for this reel" },
+        "filterStyle": { "type": "string", "description": "CSS color/filter preset applied to reel" },
+        "filterPreset": { "type": "string", "description": "Filter preset name" },
+        "uploaderId": { "type": "string", "description": "Uploader user UID" },
+        "trimStart": { "type": "number", "description": "Trim start offset in seconds" },
+        "trimEnd": { "type": "number", "description": "Trim end offset in seconds" },
+        "cropAspect": { "type": "string", "description": "Selected crop/aspect ratio framing" },
+        "cropFit": { "type": "string", "description": "contain or cover crop mode" },
+        "isMutedAudio": { "type": "boolean", "description": "Whether original audio is muted by creator" },
+        "sourceObjectPath": { "type": "string", "description": "Owner-scoped GCS source object path" },
+        "storagePath": { "type": "string", "description": "Firebase Storage path for vertical reel video" },
+        "thumbnailStoragePath": { "type": "string", "description": "Firebase Storage path for cover thumbnail" },
+        "hlsOutputPrefix": { "type": "string", "description": "Owner-scoped GCS HLS output prefix" },
+        "hlsManifestUrl": { "type": "string", "description": "Adaptive HLS manifest URL" },
+        "transcodingStatus": { "type": "string", "description": "pending, processing, ready, failed" },
+        "streamQualities": { "type": "array", "description": "Adaptive bitrate rendition metadata" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "List of reel tags" },
+        "hashtags": { "type": "array", "items": { "type": "string" }, "description": "List of reel hashtags" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp" }
+      },
+      "required": ["id", "ownerId", "videoUrl"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Interactive comment on videos or reels",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique comment ID" },
+        "targetId": { "type": "string", "description": "Parent videoId or reelId" },
+        "targetType": { "type": "string", "description": "video or reel" },
+        "userId": { "type": "string", "description": "Author UID" },
+        "userName": { "type": "string", "description": "Author display name" },
+        "authorName": { "type": "string", "description": "Author display name" },
+        "authorHandle": { "type": "string", "description": "Author handle e.g. @user" },
+        "userAvatar": { "type": "string", "description": "Author avatar URL" },
+        "authorAvatar": { "type": "string", "description": "Author avatar URL" },
+        "text": { "type": "string", "description": "Comment text content" },
+        "content": { "type": "string", "description": "Comment text content" },
+        "likes": { "type": "number", "description": "Number of likes" },
+        "dislikes": { "type": "number", "description": "Number of dislikes" },
+        "repliesCount": { "type": "number", "description": "Number of replies" },
+        "lastReplyId": { "type": "string", "description": "Last atomic reply ID linked to repliesCount" },
+        "isPinned": { "type": "boolean", "description": "Whether comment is pinned by creator" },
+        "isEdited": { "type": "boolean", "description": "Whether comment has been edited" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" }
+      },
+      "required": ["id", "targetId", "userId", "text"]
+    },
+    "CommentReply": {
+      "title": "CommentReply",
+      "description": "Reply document stored under /comments/{commentId}/replies/{replyId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique reply ID" },
+        "commentId": { "type": "string", "description": "Parent comment ID" },
+        "userId": { "type": "string", "description": "Reply author UID" },
+        "authorName": { "type": "string", "description": "Author display name" },
+        "authorHandle": { "type": "string", "description": "Author handle" },
+        "authorAvatar": { "type": "string", "description": "Author avatar URL" },
+        "content": { "type": "string", "description": "Reply text content" },
+        "likes": { "type": "number", "description": "Number of likes" },
+        "timestamp": { "type": "string", "description": "Display timestamp label" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" }
+      },
+      "required": ["id", "commentId", "userId", "content", "createdAt"]
+    },
+    "Like": {
+      "title": "Like",
+      "description": "Like record on video, reel, or comment",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of userId_targetId" },
+        "userId": { "type": "string", "description": "Liker UID" },
+        "targetId": { "type": "string", "description": "Video, reel, or comment ID" },
+        "targetType": { "type": "string", "description": "video, reel, or comment" },
+        "type": { "type": "string", "description": "like or dislike" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" }
+      },
+      "required": ["id", "userId", "targetId", "type"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "User subscription to a creator channel",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of userId_channelId" },
+        "userId": { "type": "string", "description": "Subscriber UID" },
+        "channelId": { "type": "string", "description": "Creator channel ID" },
+        "channelName": { "type": "string", "description": "Channel display name" },
+        "channelAvatar": { "type": "string", "description": "Channel avatar image URL" },
+        "notificationBell": { "type": "string", "description": "Notification bell preference: all, personalized, none" },
+        "createdAt": { "type": "number", "description": "Subscription timestamp" }
+      },
+      "required": ["id", "userId", "channelId"]
+    },
+    "Follower": {
+      "title": "Follower",
+      "description": "Social follower relation for creators and reels",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of followerId_creatorId" },
+        "followerId": { "type": "string", "description": "Follower user UID" },
+        "creatorId": { "type": "string", "description": "Followed creator UID or channel ID" },
+        "createdAt": { "type": "number", "description": "Follow timestamp" }
+      },
+      "required": ["id", "followerId", "creatorId"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Real-time user notification event",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique notification ID" },
+        "userId": { "type": "string", "description": "Recipient user UID" },
+        "senderId": { "type": "string", "description": "Authenticated sender UID" },
+        "fromUserId": { "type": "string", "description": "Authenticated sender UID alias" },
+        "type": { "type": "string", "description": "upload, reply, milestone, subscription" },
+        "title": { "type": "string", "description": "Notification title" },
+        "message": { "type": "string", "description": "Notification message summary" },
+        "avatar": { "type": "string", "description": "Sender avatar URL" },
+        "thumbnailUrl": { "type": "string", "description": "Optional video thumbnail URL" },
+        "videoId": { "type": "string", "description": "Optional target video ID" },
+        "channelId": { "type": "string", "description": "Optional target channel ID" },
+        "read": { "type": "boolean", "description": "Whether notification has been viewed" },
+        "timestamp": { "type": "string", "description": "Display timestamp label" },
+        "createdAt": { "type": "number", "description": "Notification timestamp" }
+      },
+      "required": ["id", "userId", "type", "title", "message", "read", "createdAt"]
+    },
+    "WatchHistory": {
+      "title": "WatchHistory",
+      "description": "User watch progress and playback history",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of userId_videoId" },
+        "userId": { "type": "string", "description": "Viewer user UID" },
+        "videoId": { "type": "string", "description": "Video identifier" },
+        "videoTitle": { "type": "string", "description": "Video title" },
+        "videoPoster": { "type": "string", "description": "Video poster image" },
+        "videoDuration": { "type": "number", "description": "Video duration in seconds" },
+        "progressSeconds": { "type": "number", "description": "Last playback position in seconds" },
+        "completed": { "type": "boolean", "description": "Whether playback reached completion" },
+        "watchedAt": { "type": "number", "description": "Timestamp of viewing" }
+      },
+      "required": ["id", "userId", "videoId"]
+    },
+    "WatchLater": {
+      "title": "WatchLater",
+      "description": "User Watch Later video entry synced across devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of userId_videoId" },
+        "userId": { "type": "string", "description": "Owner user UID" },
+        "videoId": { "type": "string", "description": "Saved video ID" },
+        "createdAt": { "type": "number", "description": "Saved timestamp" }
+      },
+      "required": ["id", "userId", "videoId", "createdAt"]
+    },
+    "SavedReel": {
+      "title": "SavedReel",
+      "description": "User saved Reel bookmark synced across devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Document ID composed of userId_reelId" },
+        "userId": { "type": "string", "description": "Owner user UID" },
+        "reelId": { "type": "string", "description": "Saved reel ID" },
+        "createdAt": { "type": "number", "description": "Saved timestamp" }
+      },
+      "required": ["id", "userId", "reelId", "createdAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "User timestamp marker and note on a video",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique bookmark ID" },
+        "userId": { "type": "string", "description": "Owner user UID" },
+        "videoId": { "type": "string", "description": "Target video ID" },
+        "time": { "type": "number", "description": "Timestamp position in seconds" },
+        "label": { "type": "string", "description": "Bookmark note label" },
+        "thumbnailUrl": { "type": "string", "description": "Optional video thumbnail URL" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" }
+      },
+      "required": ["id", "userId", "videoId", "time", "label", "createdAt"]
+    },
+    "Playlist": {
+      "title": "Playlist",
+      "description": "Curated collection of videos",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique playlist ID" },
+        "userId": { "type": "string", "description": "Owner user UID" },
+        "title": { "type": "string", "description": "Playlist title" },
+        "description": { "type": "string", "description": "Playlist description" },
+        "isPublic": { "type": "boolean", "description": "Public visibility flag" },
+        "isPrivate": { "type": "boolean", "description": "Private visibility flag" },
+        "videoIds": { "type": "array", "items": { "type": "string" }, "description": "List of contained video IDs" },
+        "thumbnailUrl": { "type": "string", "description": "Playlist preview thumbnail" },
+        "videoCount": { "type": "number", "description": "Count of videos" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp" }
+      },
+      "required": ["id", "userId", "title"]
+    },
+    "Analytics": {
+      "title": "Analytics",
+      "description": "Streaming performance metrics and telemetry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique metric ID" },
+        "videoId": { "type": "string", "description": "Target video ID" },
+        "userId": { "type": "string", "description": "Creator or viewer UID" },
+        "views": { "type": "number", "description": "View counts" },
+        "watchTimeSeconds": { "type": "number", "description": "Total watched seconds" },
+        "impressions": { "type": "number", "description": "Total impressions" },
+        "engagementRate": { "type": "number", "description": "Engagement ratio percentage" },
+        "bufferEvents": { "type": "number", "description": "Count of buffer stall events" },
+        "rebufferingDurationMs": { "type": "number", "description": "Total rebuffering wait time in ms" },
+        "timestamp": { "type": "number", "description": "Timestamp of metric entry" }
+      },
+      "required": ["id", "timestamp"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Content moderation report submitted by users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique report ID" },
+        "userId": { "type": "string", "description": "Reporter UID" },
+        "targetId": { "type": "string", "description": "Reported video, reel, or comment ID" },
+        "targetType": { "type": "string", "description": "video, reel, comment, or user" },
+        "reason": { "type": "string", "description": "Categorized reason" },
+        "details": { "type": "string", "description": "Additional user explanation" },
+        "status": { "type": "string", "description": "pending, reviewed, resolved, rejected" },
+        "createdAt": { "type": "number", "description": "Submission timestamp" }
+      },
+      "required": ["id", "userId", "targetId", "reason"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Video genre categorization",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique category slug or ID" },
+        "name": { "type": "string", "description": "Display name of category" },
+        "slug": { "type": "string", "description": "URL-safe slug" },
+        "description": { "type": "string", "description": "Category description" },
+        "icon": { "type": "string", "description": "Icon name or symbol" },
+        "videoCount": { "type": "number", "description": "Total videos in category" },
+        "sortOrder": { "type": "number", "description": "Display sort priority" }
+      },
+      "required": ["id", "name"]
+    },
+    "SearchHistory": {
+      "title": "SearchHistory",
+      "description": "User search query history",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique query record ID" },
+        "userId": { "type": "string", "description": "Searching user UID" },
+        "query": { "type": "string", "description": "Search text query" },
+        "timestamp": { "type": "number", "description": "Search timestamp" }
+      },
+      "required": ["id", "userId", "query"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Public creator channel metadata (no PII)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Channel identifier e.g. channel-{uid}" },
+        "ownerId": { "type": "string", "description": "Creator Firebase UID" },
+        "name": { "type": "string", "description": "Public channel display name" },
+        "handle": { "type": "string", "description": "Public channel @handle" },
+        "avatar": { "type": "string", "description": "Public avatar URL" },
+        "banner": { "type": "string", "description": "Public banner URL" },
+        "verified": { "type": "boolean", "description": "Verified badge status (admin-controlled)" },
+        "suspended": { "type": "boolean", "description": "Channel suspension status (admin-controlled)" },
+        "subscribersCount": { "type": "number", "description": "Subscriber count" },
+        "followersCount": { "type": "number", "description": "Follower count" },
+        "bio": { "type": "string", "description": "Public channel bio" },
+        "joinedDate": { "type": "string", "description": "Joined date label" },
+        "videoCount": { "type": "number", "description": "Published video count" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" },
+        "updatedAt": { "type": "number", "description": "Last update timestamp" }
+      },
+      "required": ["id", "ownerId", "name", "handle", "subscribersCount", "createdAt", "updatedAt"]
+    },
+    "RevenueLedgerEntry": {
+      "title": "RevenueLedgerEntry",
+      "description": "Server-recorded creator earnings ledger entry (30% creator / 70% platform)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "creatorUid": { "type": "string" },
+        "sourceType": { "type": "string" },
+        "grossUsd": { "type": "number" },
+        "creatorShareUsd": { "type": "number" },
+        "platformShareUsd": { "type": "number" },
+        "note": { "type": "string" },
+        "creditedByUid": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "creatorUid", "sourceType", "grossUsd", "creatorShareUsd", "platformShareUsd", "createdAt"]
+    },
+    "WithdrawalRequest": {
+      "title": "WithdrawalRequest",
+      "description": "Creator payout withdrawal request ($100 minimum) managed via Admin SDK transactions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "creatorUid": { "type": "string" },
+        "creatorEmail": { "type": "string" },
+        "amountUsd": { "type": "number" },
+        "payoutMethod": { "type": "string" },
+        "payoutAccountMasked": { "type": "string" },
+        "status": { "type": "string" },
+        "adminNote": { "type": "string" },
+        "reviewedByUid": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "creatorUid", "amountUsd", "payoutMethod", "status", "createdAt", "updatedAt"]
+    },
+    "PayoutProfile": {
+      "title": "PayoutProfile",
+      "description": "Creator payout destination record stored server-side",
+      "type": "object",
+      "properties": {
+        "creatorUid": { "type": "string" },
+        "method": { "type": "string" },
+        "account": { "type": "string" },
+        "holderName": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["creatorUid", "method", "account", "updatedAt"]
+    },
+    "AdminEntry": {
+      "title": "AdminEntry",
+      "description": "Privileged platform administrator registry (server/console managed only)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string" },
+        "addedAt": { "type": "number" }
+      },
+      "required": ["uid"]
+    },
+    "ViewLog": {
+      "title": "ViewLog",
+      "description": "Server-side 15-minute view deduplication record",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "videoId": { "type": "string" },
+        "collectionName": { "type": "string" },
+        "lastViewedAt": { "type": "number" }
+      },
+      "required": ["uid", "videoId", "lastViewedAt"]
+    },
+    "WithdrawalLock": {
+      "title": "WithdrawalLock",
+      "description": "Server-side transactional concurrency lock for creator withdrawals",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "requestId": { "type": "string" },
+        "lockedAt": { "type": "number" }
+      },
+      "required": ["uid", "lockedAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "24-hour ephemeral photo or video story with overlays, stickers, and visibility controls",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+$", "maxLength": 256 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+$", "maxLength": 256 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorHandle": { "type": "string", "maxLength": 60 },
+        "authorAvatar": { "type": "string", "maxLength": 2048 },
+        "authorVerified": { "type": "boolean" },
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "mediaUrl": { "type": "string", "maxLength": 4096 },
+        "storagePath": { "type": "string", "maxLength": 1024 },
+        "thumbnailUrl": { "type": "string", "maxLength": 4096 },
+        "caption": { "type": "string", "maxLength": 500 },
+        "textOverlays": { "type": "array" },
+        "stickers": { "type": "array" },
+        "durationSeconds": { "type": "number" },
+        "hasAudio": { "type": "boolean" },
+        "visibility": { "type": "string", "enum": ["public", "followers", "close_friends", "private"] },
+        "allowReplies": { "type": "string", "enum": ["everyone", "followers", "off"] },
+        "createdAt": { "type": "number" },
+        "expiresAt": { "type": "number" },
+        "expiresAtTimestamp": { "type": "string", "description": "Firestore Timestamp for TTL auto-deletion" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "ownerId", "channelId", "mediaType", "mediaUrl", "storagePath", "visibility", "allowReplies", "createdAt", "expiresAt", "updatedAt"]
+    },
+    "StoryAuthorSummary": {
+      "title": "StoryAuthorSummary",
+      "description": "Public story ring directory entry (contains no media URLs or private lists)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channelId": { "type": "string", "maxLength": 256 },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorHandle": { "type": "string", "maxLength": 60 },
+        "authorAvatar": { "type": "string", "maxLength": 2048 },
+        "authorVerified": { "type": "boolean" },
+        "latestStoryAt": { "type": "number" },
+        "latestExpiresAt": { "type": "number" },
+        "storyCount": { "type": "number" },
+        "hasPublicStory": { "type": "boolean" },
+        "hasFollowersStory": { "type": "boolean" },
+        "hasCloseFriendsStory": { "type": "boolean" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["ownerId", "channelId", "authorName", "latestStoryAt", "latestExpiresAt", "storyCount", "updatedAt"]
+    },
+    "StoryPrivacySettings": {
+      "title": "StoryPrivacySettings",
+      "description": "Owner-only story privacy defaults, Close Friends list, and Hide Story From list",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "defaultVisibility": { "type": "string", "enum": ["public", "followers", "close_friends", "private"] },
+        "closeFriendsIds": { "type": "array" },
+        "hiddenFromIds": { "type": "array" },
+        "allowReplies": { "type": "string", "enum": ["everyone", "followers", "off"] },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["uid", "defaultVisibility", "closeFriendsIds", "hiddenFromIds", "allowReplies", "updatedAt"]
+    },
+    "StoryView": {
+      "title": "StoryView",
+      "description": "Private story viewer record readable only by the story owner and the viewer themselves",
+      "type": "object",
+      "properties": {
+        "viewerUid": { "type": "string" },
+        "storyId": { "type": "string" },
+        "viewerName": { "type": "string", "maxLength": 100 },
+        "viewerHandle": { "type": "string", "maxLength": 60 },
+        "viewerAvatar": { "type": "string", "maxLength": 2048 },
+        "viewedAt": { "type": "number" }
+      },
+      "required": ["viewerUid", "storyId", "viewedAt"]
+    },
+    "StoryReaction": {
+      "title": "StoryReaction",
+      "description": "Emoji reaction record readable only by the story owner and the reactor themselves",
+      "type": "object",
+      "properties": {
+        "reactorUid": { "type": "string" },
+        "storyId": { "type": "string" },
+        "reactorName": { "type": "string", "maxLength": 100 },
+        "reactorHandle": { "type": "string", "maxLength": 60 },
+        "reactorAvatar": { "type": "string", "maxLength": 2048 },
+        "emoji": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["reactorUid", "storyId", "emoji", "updatedAt"]
+    },
+    "StoryReply": {
+      "title": "StoryReply",
+      "description": "Private reply to a story readable only by sender and story owner",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "storyId": { "type": "string" },
+        "storyOwnerId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string", "maxLength": 100 },
+        "senderHandle": { "type": "string", "maxLength": 60 },
+        "senderAvatar": { "type": "string", "maxLength": 2048 },
+        "text": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "storyId", "storyOwnerId", "senderId", "text", "createdAt"]
+    },
+    "StorySeen": {
+      "title": "StorySeen",
+      "description": "Per-user cross-device story viewed indicator record",
+      "type": "object",
+      "properties": {
+        "storyId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "seenAt": { "type": "number" }
+      },
+      "required": ["storyId", "ownerId", "seenAt"]
+    },
+    "StoryRateLimit": {
+      "title": "StoryRateLimit",
+      "description": "Server-time validated rate-limit timestamps for story actions",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "lastUploadAt": { "type": "string" },
+        "lastReactionAt": { "type": "string" },
+        "lastReplyAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "updatedAt"]
+    },
+    "StoryGrant": {
+      "title": "StoryGrant",
+      "description": "Per-viewer private Close Friends grant entry for querying authorized stories without leaking the full list",
+      "type": "object",
+      "properties": {
+        "storyId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "viewerUid": { "type": "string" },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["storyId", "ownerId", "viewerUid", "expiresAt"]
+    },
+    "MusicCategory": {
+      "title": "MusicCategory",
+      "description": "Verified music categories (Hindi, English, International, Instrumental)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "slug": { "type": "string" },
+        "name": { "type": "string", "maxLength": 60 },
+        "language": { "type": "string", "enum": ["hindi", "english", "international", "instrumental", "custom"] },
+        "description": { "type": "string", "maxLength": 240 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "slug", "name", "language", "active", "createdAt"]
+    },
+    "MusicLicense": {
+      "title": "MusicLicense",
+      "description": "Documented licensing metadata and usage permissions for verified catalog tracks",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "licenseType": { "type": "string", "enum": ["royalty_free", "creative_commons", "commercial_licensed", "user_owned", "user_permitted"] },
+        "providerName": { "type": "string" },
+        "licenseDocumentUrl": { "type": "string" },
+        "holderName": { "type": "string" },
+        "attributionRequired": { "type": "boolean" },
+        "attributionText": { "type": "string" },
+        "allowedInReels": { "type": "boolean" },
+        "allowedInLongVideos": { "type": "boolean" },
+        "allowedCommercialUse": { "type": "boolean" },
+        "verifiedByAdmin": { "type": "boolean" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "licenseType", "providerName", "holderName", "allowedInReels", "allowedInLongVideos", "verifiedByAdmin", "createdAt"]
+    },
+    "MusicTrack": {
+      "title": "MusicTrack",
+      "description": "Admin-verified licensed music track available for playback and video creation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string", "maxLength": 120 },
+        "artist": { "type": "string", "maxLength": 100 },
+        "categoryId": { "type": "string" },
+        "language": { "type": "string", "enum": ["hindi", "english", "international", "instrumental", "custom"] },
+        "durationSeconds": { "type": "number" },
+        "audioUrl": { "type": "string" },
+        "coverUrl": { "type": "string" },
+        "licenseId": { "type": "string" },
+        "licenseType": { "type": "string" },
+        "providerName": { "type": "string" },
+        "allowedInReels": { "type": "boolean" },
+        "allowedInLongVideos": { "type": "boolean" },
+        "attributionRequired": { "type": "boolean" },
+        "attributionText": { "type": "string" },
+        "verifiedLicense": { "type": "boolean" },
+        "isTrending": { "type": "boolean" },
+        "usageCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "pending_review", "takedown", "removed"] },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "title", "artist", "language", "durationSeconds", "audioUrl", "licenseId", "verifiedLicense", "status", "createdAt"]
+    },
+    "UserMusicUpload": {
+      "title": "UserMusicUpload",
+      "description": "Authenticated user-uploaded or recorded audio with mandatory rights confirmation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "title": { "type": "string", "maxLength": 120 },
+        "artist": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "enum": ["hindi", "english", "international", "instrumental", "custom"] },
+        "audioUrl": { "type": "string" },
+        "storagePath": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "fileSizeBytes": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "trimStartSec": { "type": "number" },
+        "trimEndSec": { "type": "number" },
+        "rightsConfirmed": { "type": "boolean" },
+        "rightsDeclarationText": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["private", "public_reuse"] },
+        "allowedInReels": { "type": "boolean" },
+        "allowedInLongVideos": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "pending_review", "takedown", "removed"] },
+        "usageCount": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "ownerId", "title", "audioUrl", "storagePath", "mimeType", "fileSizeBytes", "durationSeconds", "rightsConfirmed", "status", "createdAt"]
+    },
+    "UserFavorite": {
+      "title": "UserFavorite",
+      "description": "User favorite music track reference keyed by userId_trackId",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "trackId": { "type": "string" },
+        "sourceKind": { "type": "string", "enum": ["licensed", "user_upload"] },
+        "title": { "type": "string", "maxLength": 120 },
+        "artist": { "type": "string", "maxLength": 100 },
+        "durationSeconds": { "type": "number" },
+        "coverUrl": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "trackId", "sourceKind", "title", "createdAt"]
+    },
+    "MusicPlaylist": {
+      "title": "MusicPlaylist",
+      "description": "User-curated music playlists",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "title": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "trackRefs": { "type": "array" },
+        "isPublic": { "type": "boolean" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "ownerId", "title", "trackRefs", "isPublic", "createdAt"]
+    },
+    "MusicUsageRecord": {
+      "title": "MusicUsageRecord",
+      "description": "Audit record linking an attached audio track and mix settings to a published Reel or Long Video",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "targetType": { "type": "string", "enum": ["reel", "video"] },
+        "targetId": { "type": "string" },
+        "trackId": { "type": "string" },
+        "sourceKind": { "type": "string", "enum": ["licensed", "user_upload"] },
+        "trackTitle": { "type": "string" },
+        "trackArtist": { "type": "string" },
+        "licenseId": { "type": "string" },
+        "trimStartSec": { "type": "number" },
+        "trimEndSec": { "type": "number" },
+        "offsetSec": { "type": "number" },
+        "musicVolume": { "type": "number" },
+        "originalVolume": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "targetType", "targetId", "trackId", "sourceKind", "createdAt"]
+    },
+    "CopyrightReport": {
+      "title": "CopyrightReport",
+      "description": "Copyright complaint and takedown request submitted by authenticated users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reporterId": { "type": "string" },
+        "targetType": { "type": "string", "enum": ["music_track", "user_music_upload", "video_usage"] },
+        "targetId": { "type": "string" },
+        "targetTitle": { "type": "string" },
+        "reason": { "type": "string", "enum": ["unauthorized_upload", "copyright_infringement", "trademark_issue", "wrong_attribution", "other"] },
+        "details": { "type": "string", "maxLength": 1000 },
+        "claimantName": { "type": "string", "maxLength": 120 },
+        "claimantEmail": { "type": "string", "maxLength": 200 },
+        "ownershipStatementConfirmed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["open", "reviewing", "resolved", "takedown", "dismissed"] },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "reporterId", "targetType", "targetId", "reason", "claimantName", "ownershipStatementConfirmed", "status", "createdAt"]
+    },
+    "MusicRateLimit": {
+      "title": "MusicRateLimit",
+      "description": "Server-time validated cooldown timestamps for music uploads and copyright reports",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "lastUploadAt": { "type": "string" },
+        "lastReportAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profile records with owner-or-admin read and owner-restricted write"
+    },
+    "/videos/{videoId}": {
+      "schema": "Video",
+      "description": "Full-length video documents with streaming metadata and creator ownership"
+    },
+    "/reels/{reelId}": {
+      "schema": "Reel",
+      "description": "Vertical short video documents with creator ownership and view updates"
+    },
+    "/comments/{commentId}": {
+      "schema": "Comment",
+      "description": "User comments on videos and reels with author-restricted edits"
+    },
+    "/comments/{commentId}/replies/{replyId}": {
+      "schema": "CommentReply",
+      "description": "Threaded replies under a comment with atomic parent repliesCount sync"
+    },
+    "/likes/{likeId}": {
+      "schema": "Like",
+      "description": "User like and dislike records keyed by userId_targetId"
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": "Subscription",
+      "description": "Channel subscriptions keyed by userId_channelId"
+    },
+    "/followers/{followerId}": {
+      "schema": "Follower",
+      "description": "User follower relations for channels and creators keyed by followerId_creatorId"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "User notifications (cross-user alerts created server-side via Admin SDK)"
+    },
+    "/watchHistory/{historyId}": {
+      "schema": "WatchHistory",
+      "description": "User video watch progress and history records"
+    },
+    "/watchLater/{watchLaterId}": {
+      "schema": "WatchLater",
+      "description": "User Watch Later items keyed by userId_videoId"
+    },
+    "/savedReels/{savedReelId}": {
+      "schema": "SavedReel",
+      "description": "User saved Reels keyed by userId_reelId"
+    },
+    "/bookmarks/{bookmarkId}": {
+      "schema": "Bookmark",
+      "description": "User video moment bookmarks and notes"
+    },
+    "/playlists/{playlistId}": {
+      "schema": "Playlist",
+      "description": "Curated user video playlists with public/private visibility"
+    },
+    "/analytics/{analyticsId}": {
+      "schema": "Analytics",
+      "description": "Platform telemetry and stream performance metrics"
+    },
+    "/reports/{reportId}": {
+      "schema": "Report",
+      "description": "Content moderation reports submitted by authenticated users"
+    },
+    "/categories/{categoryId}": {
+      "schema": "Category",
+      "description": "Content categorization and genre tags"
+    },
+    "/searchHistory/{searchId}": {
+      "schema": "SearchHistory",
+      "description": "User search queries for personalized recommendations"
+    },
+    "/channels/{channelId}": {
+      "schema": "Channel",
+      "description": "Public creator channel metadata with owner-restricted writes and admin-controlled verification/suspension"
+    },
+    "/revenueLedger/{entryId}": {
+      "schema": "RevenueLedgerEntry",
+      "description": "Server-managed creator revenue ledger entries (creator-read / server-write)"
+    },
+    "/withdrawalRequests/{requestId}": {
+      "schema": "WithdrawalRequest",
+      "description": "Server-managed creator withdrawal requests (creator-read / server-write)"
+    },
+    "/payoutProfiles/{uid}": {
+      "schema": "PayoutProfile",
+      "description": "Server-managed creator payout profiles (owner-read / server-write)"
+    },
+    "/admins/{uid}": {
+      "schema": "AdminEntry",
+      "description": "Administrator role registry (server/console write only)"
+    },
+    "/viewLogs/{logId}": {
+      "schema": "ViewLog",
+      "description": "Server-managed view deduplication logs"
+    },
+    "/withdrawalLocks/{uid}": {
+      "schema": "WithdrawalLock",
+      "description": "Server-managed transactional locks for payout requests"
+    },
+    "/stories/{storyId}": {
+      "schema": "Story",
+      "description": "24-hour ephemeral stories with rules-enforced privacy, expiration, and ownership"
+    },
+    "/stories/{storyId}/allowedViewers/{viewerUid}": {
+      "schema": "StorySeen",
+      "description": "Per-viewer Close Friends grant doc (prevents leaking the full Close Friends list)"
+    },
+    "/stories/{storyId}/hiddenViewers/{viewerUid}": {
+      "schema": "StorySeen",
+      "description": "Per-viewer Hide Story From denial doc (prevents leaking the full hidden list)"
+    },
+    "/stories/{storyId}/views/{viewerUid}": {
+      "schema": "StoryView",
+      "description": "Private story viewer list (owner-only listing)"
+    },
+    "/stories/{storyId}/reactions/{reactorUid}": {
+      "schema": "StoryReaction",
+      "description": "Story emoji reactions (owner-only listing)"
+    },
+    "/stories/{storyId}/replies/{replyId}": {
+      "schema": "StoryReply",
+      "description": "Private replies to stories (sender and owner only)"
+    },
+    "/storyAuthors/{ownerId}": {
+      "schema": "StoryAuthorSummary",
+      "description": "Public story ring directory containing metadata only (no media URLs or private lists)"
+    },
+    "/storyPrivacy/{uid}": {
+      "schema": "StoryPrivacySettings",
+      "description": "Private per-user story defaults, Close Friends list, and Hide Story From list"
+    },
+    "/storySeen/{uid}/items/{storyId}": {
+      "schema": "StorySeen",
+      "description": "Private cross-device seen story markers"
+    },
+    "/storyRateLimits/{uid}": {
+      "schema": "StoryRateLimit",
+      "description": "Server-timestamp rate-limiting records for story uploads, reactions, and replies"
+    },
+    "/storyGrants/{viewerUid}/items/{storyId}": {
+      "schema": "StoryGrant",
+      "description": "Private per-viewer Close Friends grant index"
+    },
+    "/musicCategories/{categoryId}": {
+      "schema": "MusicCategory",
+      "description": "Public read music category catalog; admin write only"
+    },
+    "/musicLicenses/{licenseId}": {
+      "schema": "MusicLicense",
+      "description": "Documented licensing metadata readable by authenticated users; admin write only"
+    },
+    "/musicTracks/{trackId}": {
+      "schema": "MusicTrack",
+      "description": "Verified active licensed music catalog; admin write only"
+    },
+    "/userMusicUploads/{uploadId}": {
+      "schema": "UserMusicUpload",
+      "description": "User-uploaded audio with owner-only writes, rights confirmation, size/type enforcement, and upload cooldown"
+    },
+    "/musicFavorites/{favoriteId}": {
+      "schema": "UserFavorite",
+      "description": "Private per-user music favorites keyed by userId_trackId"
+    },
+    "/musicPlaylists/{playlistId}": {
+      "schema": "MusicPlaylist",
+      "description": "User music playlists with owner-restricted writes"
+    },
+    "/musicUsageRecords/{usageId}": {
+      "schema": "MusicUsageRecord",
+      "description": "Music usage records attached to published Reels and Long Videos"
+    },
+    "/copyrightReports/{reportId}": {
+      "schema": "CopyrightReport",
+      "description": "Copyright complaints and takedown reports with reporter/admin read and admin resolution"
+    },
+    "/musicRateLimits/{uid}": {
+      "schema": "MusicRateLimit",
+      "description": "Server-timestamp rate-limiting records for music uploads and copyright reports"
+    }
+  }
+}

@@ -1,0 +1,178 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return signedIn() && (
+        request.auth.token.admin == true ||
+        (
+          request.auth.token.email == 'kashishverma8218@gmail.com' &&
+          request.auth.token.email_verified == true
+        )
+      );
+    }
+
+    // USER PROFILE IMAGES
+    match /profileImages/{uid}/{allPaths=**} {
+      allow read: if true;
+
+      allow create, update: if isOwner(uid)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // VIDEO UPLOADS (MP4, MOV, WebM, M4V up to 500 MB)
+    match /videos/{uid}/{allPaths=**} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create, update: if isOwner(uid)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 500 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('video/(mp4|quicktime|webm|x-m4v)');
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // THUMBNAILS (up to 5 MB)
+    match /thumbnails/{uid}/{allPaths=**} {
+      allow read: if true;
+
+      allow create, update: if isOwner(uid)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)');
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // REELS UPLOADS (MP4, MOV, WebM, M4V up to 500 MB)
+    match /reels/{uid}/{allPaths=**} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create, update: if isOwner(uid)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 500 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('video/(mp4|quicktime|webm|x-m4v)');
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // TRANSCODED HLS SEGMENTS & MANIFESTS (Server/Transcoder-written, owner/admin readable/deletable)
+    match /processed/{uid}/{allPaths=**} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create, update: if false;
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // DIRECT MESSAGE ATTACHMENTS (Participant-only read/write matching dm_{uidA}_{uidB})
+    match /dmMedia/{conversationId}/{uid}/{allPaths=**} {
+      allow read: if signedIn() && (
+        conversationId.matches('^dm_' + request.auth.uid + '_[a-zA-Z0-9_-]+$')
+        || conversationId.matches('^dm_[a-zA-Z0-9_-]+_' + request.auth.uid + '$')
+        || isAdmin()
+      );
+
+      allow create, update: if isOwner(uid)
+        && (
+          conversationId.matches('^dm_' + request.auth.uid + '_[a-zA-Z0-9_-]+$')
+          || conversationId.matches('^dm_[a-zA-Z0-9_-]+_' + request.auth.uid + '$')
+        )
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.contentType != null
+        && (
+          (request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') && request.resource.size <= 5 * 1024 * 1024)
+          || (request.resource.contentType.matches('video/(mp4|quicktime|webm|x-m4v)') && request.resource.size <= 50 * 1024 * 1024)
+          || (request.resource.contentType.matches('audio/(webm|mp4|mpeg|ogg|wav)') && request.resource.size <= 10 * 1024 * 1024)
+        );
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // STORY MEDIA UPLOADS (Images <= 10 MB, Videos <= 50 MB, owner-only write/delete)
+    // Note: Story visibility (Public/Followers/Close Friends/Hide From/Blocked/24h expiry)
+    // is enforced in Firestore Security Rules before issuing media references.
+    // Because this app uses a named Firestore database (not (default)), cross-service
+    // firestore.get() calls cannot be used in Storage rules until a custom signed-URL
+    // gateway is enabled alongside the Storage bucket setup.
+    match /stories/{uid}/{storyId}/{fileName} {
+      allow read: if signedIn();
+
+      allow create, update: if isOwner(uid)
+        && storyId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.contentType != null
+        && (
+          (request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') && request.resource.size <= 10 * 1024 * 1024)
+          || (request.resource.contentType.matches('video/(mp4|quicktime|webm|x-m4v)') && request.resource.size <= 50 * 1024 * 1024)
+        );
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // USER MUSIC UPLOADS (Audio <= 25 MB, owner/admin-only read & delete, immutable create-only upload)
+    // Because this app uses a named Firestore database (not (default)), cross-service
+    // firestore.get() calls cannot verify `visibility == 'public_reuse'` in Storage rules.
+    // Fail closed so private user audio cannot be read by other authenticated users.
+    match /musicUploads/{uid}/{uploadId}/{fileName} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create: if isOwner(uid)
+        && uploadId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,120}$')
+        && !fileName.matches('.*\\.\\..*')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 25 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('audio/(mpeg|mp3|mp4|x-m4a|m4a|aac|wav|x-wav|ogg|webm)');
+
+      // Prevent unauthorized replacement/overwrite of previously uploaded audio objects
+      allow update: if false;
+
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // LICENSED MUSIC CATALOG (Admin-managed uploads, signed-in preview/playback)
+    match /musicTracks/{trackId}/{fileName} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        && trackId.matches('^[a-zA-Z0-9_-]{1,128}$')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,120}$')
+        && !fileName.matches('.*\\.\\..*')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('audio/(mpeg|mp3|mp4|x-m4a|m4a|aac|wav|x-wav|ogg|webm)');
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // DEFAULT SECURITY
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

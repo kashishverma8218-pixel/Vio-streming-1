@@ -1,0 +1,2572 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // AUTH & ROLE HELPERS
+    // -------------------------------------------------------------------------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 256 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // Admin lookup via admins collection or verified bootstrapped owner email
+    function isAdmin() {
+      return signedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'kashishverma8218@gmail.com' && request.auth.token.email_verified == true)
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // ATOMIC COUNTER & INTERACTION HELPERS
+    // -------------------------------------------------------------------------
+    function isValidVideoLikeUpdate(videoId, likePath) {
+      return (
+        // 1. Add new like/dislike atomically with /likes/{uid}_{videoId}
+        (!exists(likePath)
+          && existsAfter(likePath)
+          && getAfter(likePath).data.userId == request.auth.uid
+          && getAfter(likePath).data.targetId == videoId
+          && (
+            (getAfter(likePath).data.type == 'like'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+              && request.resource.data.likes is int
+              && request.resource.data.likes == resource.data.get('likes', 0) + 1)
+            ||
+            (getAfter(likePath).data.type == 'dislike'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dislikes'])
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) + 1)
+          ))
+        ||
+        // 2. Remove existing like/dislike atomically with /likes/{uid}_{videoId}
+        (exists(likePath)
+          && !existsAfter(likePath)
+          && (
+            (get(likePath).data.type == 'like'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+              && request.resource.data.likes is int
+              && request.resource.data.likes >= 0
+              && request.resource.data.likes == resource.data.get('likes', 0) - 1)
+            ||
+            (get(likePath).data.type == 'dislike'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dislikes'])
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes >= 0
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) - 1)
+          ))
+        ||
+        // 3. Switch reaction between like <-> dislike atomically
+        (exists(likePath)
+          && existsAfter(likePath)
+          && getAfter(likePath).data.userId == request.auth.uid
+          && getAfter(likePath).data.targetId == videoId
+          && get(likePath).data.type != getAfter(likePath).data.type
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'dislikes'])
+          && (
+            (getAfter(likePath).data.type == 'like'
+              && request.resource.data.likes is int
+              && request.resource.data.likes == resource.data.get('likes', 0) + 1
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['dislikes']) || (
+                request.resource.data.dislikes is int
+                && request.resource.data.dislikes >= 0
+                && request.resource.data.dislikes == resource.data.get('dislikes', 0) - 1
+              )))
+            ||
+            (getAfter(likePath).data.type == 'dislike'
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) + 1
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['likes']) || (
+                request.resource.data.likes is int
+                && request.resource.data.likes >= 0
+                && request.resource.data.likes == resource.data.get('likes', 0) - 1
+              )))
+          ))
+      );
+    }
+
+    function isValidVideoInteraction(videoId) {
+      return isValidVideoLikeUpdate(
+        videoId,
+        /databases/$(database)/documents/likes/$(request.auth.uid + '_' + videoId)
+      );
+    }
+
+    function isValidReelLikeUpdate(reelId, likePath) {
+      return (
+        (!exists(likePath)
+          && existsAfter(likePath)
+          && getAfter(likePath).data.userId == request.auth.uid
+          && getAfter(likePath).data.targetId == reelId
+          && getAfter(likePath).data.type == 'like'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+          && request.resource.data.likes is int
+          && request.resource.data.likes == resource.data.get('likes', 0) + 1)
+        ||
+        (exists(likePath)
+          && !existsAfter(likePath)
+          && get(likePath).data.type == 'like'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+          && request.resource.data.likes is int
+          && request.resource.data.likes >= 0
+          && request.resource.data.likes == resource.data.get('likes', 0) - 1)
+      );
+    }
+
+    function isValidReelCommentCountUpdate(reelId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentsCount', 'lastCommentId'])
+        && request.resource.data.commentsCount is int
+        && request.resource.data.commentsCount == resource.data.get('commentsCount', 0) + 1
+        && isValidId(request.resource.data.lastCommentId)
+        && !exists(/databases/$(database)/documents/comments/$(request.resource.data.lastCommentId))
+        && existsAfter(/databases/$(database)/documents/comments/$(request.resource.data.lastCommentId))
+        && getAfter(/databases/$(database)/documents/comments/$(request.resource.data.lastCommentId)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/comments/$(request.resource.data.lastCommentId)).data.targetId == reelId;
+    }
+
+    function isValidReelShareUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sharesCount'])
+        && request.resource.data.sharesCount is int
+        && request.resource.data.sharesCount == resource.data.get('sharesCount', 0) + 1;
+    }
+
+    function isValidReelInteraction(reelId) {
+      return isValidReelLikeUpdate(
+          reelId,
+          /databases/$(database)/documents/likes/$(request.auth.uid + '_' + reelId)
+        )
+        || isValidReelCommentCountUpdate(reelId)
+        || isValidReelShareUpdate();
+    }
+
+    function isValidCommentLikeUpdate(commentId, likePath) {
+      return (
+        // 1. Add new comment like/dislike atomically with /likes/{uid}_{commentId}
+        (!exists(likePath)
+          && existsAfter(likePath)
+          && getAfter(likePath).data.userId == request.auth.uid
+          && getAfter(likePath).data.targetId == commentId
+          && getAfter(likePath).data.get('targetType', '') == 'comment'
+          && (
+            (getAfter(likePath).data.type == 'like'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+              && request.resource.data.likes is int
+              && request.resource.data.likes == resource.data.get('likes', 0) + 1)
+            ||
+            (getAfter(likePath).data.type == 'dislike'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dislikes'])
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) + 1)
+          ))
+        ||
+        // 2. Remove existing comment like/dislike atomically
+        (exists(likePath)
+          && !existsAfter(likePath)
+          && (
+            (get(likePath).data.type == 'like'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+              && request.resource.data.likes is int
+              && request.resource.data.likes >= 0
+              && request.resource.data.likes == resource.data.get('likes', 0) - 1)
+            ||
+            (get(likePath).data.type == 'dislike'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dislikes'])
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes >= 0
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) - 1)
+          ))
+        ||
+        // 3. Switch comment reaction like <-> dislike atomically
+        (exists(likePath)
+          && existsAfter(likePath)
+          && getAfter(likePath).data.userId == request.auth.uid
+          && getAfter(likePath).data.targetId == commentId
+          && getAfter(likePath).data.get('targetType', '') == 'comment'
+          && get(likePath).data.type != getAfter(likePath).data.type
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'dislikes'])
+          && (
+            (getAfter(likePath).data.type == 'like'
+              && request.resource.data.likes is int
+              && request.resource.data.likes == resource.data.get('likes', 0) + 1
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['dislikes']) || (
+                request.resource.data.dislikes is int
+                && request.resource.data.dislikes >= 0
+                && request.resource.data.dislikes == resource.data.get('dislikes', 0) - 1
+              )))
+            ||
+            (getAfter(likePath).data.type == 'dislike'
+              && request.resource.data.dislikes is int
+              && request.resource.data.dislikes == resource.data.get('dislikes', 0) + 1
+              && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['likes']) || (
+                request.resource.data.likes is int
+                && request.resource.data.likes >= 0
+                && request.resource.data.likes == resource.data.get('likes', 0) - 1
+              )))
+          ))
+      );
+    }
+
+    function isValidCommentReplyUpdate(commentId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['repliesCount', 'lastReplyId'])
+        && request.resource.data.repliesCount is int
+        && request.resource.data.repliesCount == resource.data.get('repliesCount', 0) + 1
+        && isValidId(request.resource.data.lastReplyId)
+        && !exists(/databases/$(database)/documents/comments/$(commentId)/replies/$(request.resource.data.lastReplyId))
+        && existsAfter(/databases/$(database)/documents/comments/$(commentId)/replies/$(request.resource.data.lastReplyId))
+        && getAfter(/databases/$(database)/documents/comments/$(commentId)/replies/$(request.resource.data.lastReplyId)).data.userId == request.auth.uid;
+    }
+
+    function isValidCommentInteraction(commentId) {
+      return isValidCommentLikeUpdate(
+          commentId,
+          /databases/$(database)/documents/likes/$(request.auth.uid + '_' + commentId)
+        )
+        || isValidCommentReplyUpdate(commentId);
+    }
+
+    function isOwnedMediaPathRule(val, prefixA, prefixB) {
+      return val is string
+        && val.size() > 0
+        && val.size() <= 1024
+        && !val.matches('.*\\.\\..*')
+        && val.split('/').size() >= 3
+        && val.split('/')[0] in [prefixA, prefixB]
+        && val.split('/')[1] == request.auth.uid;
+    }
+
+    function isValidPayoutProfileMap(p) {
+      return p is map
+        && p.keys().hasAll(['creatorUid', 'method', 'account', 'updatedAt'])
+        && p.keys().hasOnly(['creatorUid', 'method', 'account', 'holderName', 'updatedAt'])
+        && p.creatorUid == request.auth.uid
+        && p.method in ['upi', 'bank', 'paypal']
+        && p.account is string && p.account.size() >= 4 && p.account.size() <= 160
+        && (!('holderName' in p) || (p.holderName is string && p.holderName.size() <= 120))
+        && p.updatedAt is int;
+    }
+
+    function isValidUserDocFields(data, uid) {
+      return data.keys().hasAll(['uid'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'handle', 'photoURL', 'bannerURL',
+          'bio', 'subscribersCount', 'blockedChannelIds', 'role', 'payoutProfile',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && (!('email' in data) || (data.email is string && data.email.size() <= 320))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100))
+        && (!('handle' in data) || (data.handle is string && data.handle.size() <= 60))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2048))
+        && (!('bannerURL' in data) || (data.bannerURL is string && data.bannerURL.size() <= 2048))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1000))
+        && (!('subscribersCount' in data) || (data.subscribersCount is int && data.subscribersCount >= 0))
+        && (!('blockedChannelIds' in data) || (
+          data.blockedChannelIds is list
+          && data.blockedChannelIds.size() <= 500
+          && (data.blockedChannelIds.size() == 0 || (data.blockedChannelIds[0] is string && data.blockedChannelIds[0].size() <= 128))
+        ))
+        && (!('payoutProfile' in data) || isValidPayoutProfileMap(data.payoutProfile))
+        && (!('createdAt' in data) || data.createdAt is int)
+        && (!('updatedAt' in data) || data.updatedAt is int);
+    }
+
+    // =========================================================================
+    // 1. USER PROFILES (PII protected: owner or admin read)
+    // =========================================================================
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(uid)
+                    && isValidUserDocFields(request.resource.data, uid)
+                    && request.resource.data.uid == request.auth.uid
+                    && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'creator'])
+                    && (!('subscribersCount' in request.resource.data) || request.resource.data.subscribersCount == 0);
+      allow update: if (isOwner(uid)
+                      && isValidUserDocFields(request.resource.data, uid)
+                      && request.resource.data.uid == resource.data.uid
+                      && (!('role' in request.resource.data) || ('role' in resource.data && request.resource.data.role == resource.data.role))
+                      && (!('subscribersCount' in request.resource.data) || request.resource.data.subscribersCount == resource.data.get('subscribersCount', 0)))
+                    || isAdmin();
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // =========================================================================
+    // 1B. CHANNELS (Public creator metadata only - atomic sub/follow counters)
+    // =========================================================================
+    function isValidChannelDoc(data, channelId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'handle', 'subscribersCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'handle', 'avatar', 'banner', 'verified', 'suspended',
+          'subscribersCount', 'followersCount', 'bio', 'joinedDate', 'videoCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == channelId && isValidId(channelId)
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.handle is string && data.handle.size() > 0 && data.handle.size() <= 60
+        && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 2048))
+        && (!('banner' in data) || (data.banner is string && data.banner.size() <= 2048))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 1000))
+        && (!('joinedDate' in data) || (data.joinedDate is string && data.joinedDate.size() <= 64))
+        && (!('verified' in data) || data.verified is bool)
+        && (!('suspended' in data) || data.suspended is bool)
+        && data.subscribersCount is int && data.subscribersCount >= 0
+        && (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0))
+        && (!('videoCount' in data) || (data.videoCount is int && data.videoCount >= 0))
+        && data.createdAt is int
+        && data.updatedAt is int;
+    }
+
+    function isValidChannelSubscriptionSync(channelId, subPath) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['subscribersCount', 'updatedAt'])
+        && request.resource.data.subscribersCount is int
+        && request.resource.data.subscribersCount >= 0
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt']) || request.resource.data.updatedAt is int)
+        && (
+          (!exists(subPath)
+            && existsAfter(subPath)
+            && getAfter(subPath).data.userId == request.auth.uid
+            && getAfter(subPath).data.channelId == channelId
+            && request.resource.data.subscribersCount == resource.data.get('subscribersCount', 0) + 1)
+          ||
+          (exists(subPath)
+            && !existsAfter(subPath)
+            && (
+              (resource.data.get('subscribersCount', 0) == 0 && request.resource.data.subscribersCount == 0)
+              ||
+              (resource.data.get('subscribersCount', 0) > 0 && request.resource.data.subscribersCount == resource.data.get('subscribersCount', 0) - 1)
+            ))
+        );
+    }
+
+    function isValidChannelFollowerSync(channelId, followPath) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followersCount', 'updatedAt'])
+        && request.resource.data.followersCount is int
+        && request.resource.data.followersCount >= 0
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt']) || request.resource.data.updatedAt is int)
+        && (
+          (!exists(followPath)
+            && existsAfter(followPath)
+            && getAfter(followPath).data.followerId == request.auth.uid
+            && getAfter(followPath).data.creatorId == channelId
+            && request.resource.data.followersCount == resource.data.get('followersCount', 0) + 1)
+          ||
+          (exists(followPath)
+            && !existsAfter(followPath)
+            && (
+              (resource.data.get('followersCount', 0) == 0 && request.resource.data.followersCount == 0)
+              ||
+              (resource.data.get('followersCount', 0) > 0 && request.resource.data.followersCount == resource.data.get('followersCount', 0) - 1)
+            ))
+        );
+    }
+
+    function isValidChannelInteraction(channelId) {
+      return isValidChannelSubscriptionSync(
+          channelId,
+          /databases/$(database)/documents/subscriptions/$(request.auth.uid + '_' + channelId)
+        )
+        || isValidChannelFollowerSync(
+          channelId,
+          /databases/$(database)/documents/followers/$(request.auth.uid + '_' + channelId)
+        );
+    }
+
+    match /channels/{channelId} {
+      allow get: if isValidId(channelId);
+      allow list: if true;
+
+      allow create: if (signedIn()
+                    && isValidId(channelId)
+                    && isValidChannelDoc(request.resource.data, channelId)
+                    && request.resource.data.ownerId == request.auth.uid
+                    && request.resource.data.subscribersCount == 0
+                    && (!('followersCount' in request.resource.data) || request.resource.data.followersCount == 0)
+                    && (!('verified' in request.resource.data) || request.resource.data.verified == false)
+                    && (!('suspended' in request.resource.data) || request.resource.data.suspended == false))
+                    || isAdmin();
+
+      allow update: if isValidId(channelId) && ((signedIn() && (
+                      (resource.data.ownerId == request.auth.uid
+                        && isValidChannelDoc(request.resource.data, channelId)
+                        && request.resource.data.ownerId == resource.data.ownerId
+                        && request.resource.data.createdAt == resource.data.createdAt
+                        && request.resource.data.subscribersCount == resource.data.subscribersCount
+                        && request.resource.data.get('followersCount', 0) == resource.data.get('followersCount', 0)
+                        && (!('verified' in request.resource.data) || request.resource.data.get('verified', false) == resource.data.get('verified', false))
+                        && (!('suspended' in request.resource.data) || request.resource.data.get('suspended', false) == resource.data.get('suspended', false)))
+                      || isValidChannelInteraction(channelId)
+                    )) || isAdmin());
+
+      allow delete: if isValidId(channelId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 2. VIDEOS (Protected counters, isTrending admin-only, visibility & path prefix enforced)
+    // =========================================================================
+    function isValidVideoCreate(data, videoId) {
+      return isValidId(videoId)
+        && data.keys().hasAll(['id', 'ownerId', 'title', 'url', 'channelId', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'uploaderId', 'userId', 'title', 'description',
+          'url', 'poster', 'channelId', 'views', 'likes', 'dislikes',
+          'publishedAt', 'duration', 'category', 'tags', 'hashtags', 'isTrending',
+          'visibility', 'hideLikes', 'commentsControl', 'ageRestricted', 'status',
+          'createdAt', 'updatedAt', 'streamQualities', 'hlsManifestUrl', 'backupStreams',
+          'transcodingStatus', 'sourceObjectPath', 'storagePath', 'thumbnailStoragePath',
+          'hlsOutputPrefix', 'transcodingError', 'sourceWidth', 'sourceHeight',
+          'language', 'monetizationEnabled', 'filterStyle', 'filterPreset',
+          'trimStart', 'trimEnd', 'cropAspect', 'cropFit', 'isMutedAudio'
+        ])
+        && data.id == videoId
+        && data.ownerId == request.auth.uid
+        && (!('userId' in data) || data.userId == request.auth.uid)
+        && (!('uploaderId' in data) || data.uploaderId == request.auth.uid)
+        && isValidId(data.channelId)
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.url is string && data.url.size() > 0 && data.url.size() <= 4096
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && (!('poster' in data) || (data.poster is string && data.poster.size() <= 4096))
+        && (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64))
+        && ('duration' in data) && (data.duration is int || data.duration is float) && data.duration > 0 && data.duration <= 300
+        && (!('category' in data) || (data.category is string && data.category.size() <= 100))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 64))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 30))
+        && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 30))
+        && (!('streamQualities' in data) || (data.streamQualities is list && data.streamQualities.size() <= 10))
+        && (!('backupStreams' in data) || (data.backupStreams is list && data.backupStreams.size() <= 10))
+        && (!('hlsManifestUrl' in data) || (data.hlsManifestUrl is string && data.hlsManifestUrl.size() <= 4096))
+        && (!('transcodingStatus' in data) || data.transcodingStatus in ['pending', 'processing', 'ready', 'failed'])
+        && (!('sourceObjectPath' in data) || isOwnedMediaPathRule(data.sourceObjectPath, 'videos', 'reels'))
+        && (!('storagePath' in data) || isOwnedMediaPathRule(data.storagePath, 'videos', 'reels'))
+        && (!('thumbnailStoragePath' in data) || isOwnedMediaPathRule(data.thumbnailStoragePath, 'thumbnails', 'thumbnails'))
+        && (!('hlsOutputPrefix' in data) || isOwnedMediaPathRule(data.hlsOutputPrefix, 'processed', 'processed'))
+        && (!('transcodingError' in data) || data.transcodingError == null || (data.transcodingError is string && data.transcodingError.size() <= 500))
+        && (!('sourceWidth' in data) || (data.sourceWidth is int && data.sourceWidth >= 0 && data.sourceWidth <= 16384))
+        && (!('sourceHeight' in data) || (data.sourceHeight is int && data.sourceHeight >= 0 && data.sourceHeight <= 16384))
+        && (!('visibility' in data) || data.visibility in ['public', 'unlisted', 'private'])
+        && (!('status' in data) || data.status in ['published', 'draft', 'unlisted', 'archived'])
+        && (!('commentsControl' in data) || data.commentsControl in ['allow_all', 'hold_inappropriate', 'hold_all', 'disabled'])
+        && (!('hideLikes' in data) || data.hideLikes is bool)
+        && (!('ageRestricted' in data) || data.ageRestricted is bool)
+        && (!('monetizationEnabled' in data) || data.monetizationEnabled is bool)
+        && (!('isMutedAudio' in data) || data.isMutedAudio is bool)
+        && (!('filterStyle' in data) || (data.filterStyle is string && data.filterStyle.size() <= 300))
+        && (!('filterPreset' in data) || (data.filterPreset is string && data.filterPreset.size() <= 64))
+        && (!('cropAspect' in data) || data.cropAspect in ['original', '16:9', '9:16', '1:1', '4:5'])
+        && (!('cropFit' in data) || data.cropFit in ['contain', 'cover'])
+        && (!('trimStart' in data) || ((data.trimStart is int || data.trimStart is float) && data.trimStart >= 0 && data.trimStart <= 300))
+        && (!('trimEnd' in data) || ((data.trimEnd is int || data.trimEnd is float) && data.trimEnd >= 0 && data.trimEnd <= 300))
+        && (!('views' in data) || data.views == 0)
+        && (!('likes' in data) || data.likes == 0)
+        && (!('dislikes' in data) || data.dislikes == 0)
+        && (!('isTrending' in data) || data.isTrending == false)
+        && data.createdAt is int
+        && (!('updatedAt' in data) || data.updatedAt is int);
+    }
+
+    function isValidVideoCreatorUpdate() {
+      return resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.get('isTrending', false) == resource.data.get('isTrending', false)
+        && request.resource.data.get('views', 0) == resource.data.get('views', 0)
+        && request.resource.data.get('likes', 0) == resource.data.get('likes', 0)
+        && request.resource.data.get('dislikes', 0) == resource.data.get('dislikes', 0)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'description', 'category', 'visibility', 'poster', 'tags',
+          'hashtags', 'language', 'monetizationEnabled', 'filterStyle', 'filterPreset',
+          'hideLikes', 'commentsControl', 'ageRestricted', 'cropAspect', 'cropFit',
+          'trimStart', 'trimEnd', 'isMutedAudio', 'updatedAt'
+        ])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['title'])
+            || (request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 200))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['description'])
+            || (request.resource.data.description is string && request.resource.data.description.size() <= 5000))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibility'])
+            || request.resource.data.visibility in ['public', 'unlisted', 'private'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['poster'])
+            || (request.resource.data.poster is string && request.resource.data.poster.size() <= 4096))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['category'])
+            || (request.resource.data.category is string && request.resource.data.category.size() <= 100))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['language'])
+            || (request.resource.data.language is string && request.resource.data.language.size() <= 64))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['tags'])
+            || (request.resource.data.tags is list && request.resource.data.tags.size() <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hashtags'])
+            || (request.resource.data.hashtags is list && request.resource.data.hashtags.size() <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['monetizationEnabled'])
+            || request.resource.data.monetizationEnabled is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hideLikes'])
+            || request.resource.data.hideLikes is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['ageRestricted'])
+            || request.resource.data.ageRestricted is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isMutedAudio'])
+            || request.resource.data.isMutedAudio is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['commentsControl'])
+            || request.resource.data.commentsControl in ['allow_all', 'hold_inappropriate', 'hold_all', 'disabled'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['filterStyle'])
+            || (request.resource.data.filterStyle is string && request.resource.data.filterStyle.size() <= 300))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['filterPreset'])
+            || (request.resource.data.filterPreset is string && request.resource.data.filterPreset.size() <= 64))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['cropAspect'])
+            || request.resource.data.cropAspect in ['original', '16:9', '9:16', '1:1', '4:5'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['cropFit'])
+            || request.resource.data.cropFit in ['contain', 'cover'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['trimStart'])
+            || ((request.resource.data.trimStart is int || request.resource.data.trimStart is float) && request.resource.data.trimStart >= 0 && request.resource.data.trimStart <= 300))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['trimEnd'])
+            || ((request.resource.data.trimEnd is int || request.resource.data.trimEnd is float) && request.resource.data.trimEnd >= 0 && request.resource.data.trimEnd <= 300))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt'])
+            || request.resource.data.updatedAt is int);
+    }
+
+    match /videos/{videoId} {
+      allow get: if isValidId(videoId) && (
+                   (!('visibility' in resource.data) || resource.data.visibility != 'private')
+                   || (signedIn() && resource.data.ownerId == request.auth.uid)
+                   || isAdmin()
+                 );
+
+      allow list: if (!('visibility' in resource.data) || resource.data.visibility == 'public')
+                  || (signedIn() && resource.data.ownerId == request.auth.uid)
+                  || isAdmin();
+
+      allow create: if (signedIn() && isValidVideoCreate(request.resource.data, videoId))
+                    || (isAdmin() && isValidId(videoId));
+
+      allow update: if isValidId(videoId) && ((signedIn() && (
+                      isValidVideoCreatorUpdate() ||
+                      isValidVideoInteraction(videoId)
+                    )) || isAdmin());
+
+      allow delete: if isValidId(videoId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 3. REELS (Protected counters, isTrending admin-only, visibility & path prefix enforced)
+    // =========================================================================
+    function isValidReelCreate(data, reelId) {
+      return isValidId(reelId)
+        && data.keys().hasAll(['id', 'ownerId', 'title', 'videoUrl', 'channelId', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'uploaderId', 'userId', 'title', 'description',
+          'videoUrl', 'poster', 'channelId', 'views', 'likes', 'dislikes',
+          'commentsCount', 'sharesCount', 'audioTrack', 'audioArtist', 'tags',
+          'hashtags', 'visibility', 'status', 'createdAt', 'updatedAt', 'duration',
+          'sourceObjectPath', 'storagePath', 'thumbnailStoragePath', 'hlsOutputPrefix',
+          'hlsManifestUrl', 'transcodingStatus', 'streamQualities', 'category',
+          'language', 'monetizationEnabled', 'filterStyle', 'filterPreset',
+          'trimStart', 'trimEnd', 'cropAspect', 'cropFit', 'isMutedAudio', 'isTrending'
+        ])
+        && data.id == reelId
+        && data.ownerId == request.auth.uid
+        && (!('userId' in data) || data.userId == request.auth.uid)
+        && (!('uploaderId' in data) || data.uploaderId == request.auth.uid)
+        && isValidId(data.channelId)
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.videoUrl is string && data.videoUrl.size() > 0 && data.videoUrl.size() <= 4096
+        && (!('description' in data) || (data.description is string && data.description.size() <= 5000))
+        && (!('poster' in data) || (data.poster is string && data.poster.size() <= 4096))
+        && (!('audioTrack' in data) || (data.audioTrack is string && data.audioTrack.size() <= 200))
+        && (!('audioArtist' in data) || (data.audioArtist is string && data.audioArtist.size() <= 120))
+        && ('duration' in data) && (data.duration is int || data.duration is float) && data.duration > 0 && data.duration <= 30
+        && (!('category' in data) || (data.category is string && data.category.size() <= 100))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 64))
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 30))
+        && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 30))
+        && (!('streamQualities' in data) || (data.streamQualities is list && data.streamQualities.size() <= 10))
+        && (!('hlsManifestUrl' in data) || (data.hlsManifestUrl is string && data.hlsManifestUrl.size() <= 4096))
+        && (!('transcodingStatus' in data) || data.transcodingStatus in ['pending', 'processing', 'ready', 'failed'])
+        && (!('sourceObjectPath' in data) || isOwnedMediaPathRule(data.sourceObjectPath, 'videos', 'reels'))
+        && (!('storagePath' in data) || isOwnedMediaPathRule(data.storagePath, 'videos', 'reels'))
+        && (!('thumbnailStoragePath' in data) || isOwnedMediaPathRule(data.thumbnailStoragePath, 'thumbnails', 'thumbnails'))
+        && (!('hlsOutputPrefix' in data) || isOwnedMediaPathRule(data.hlsOutputPrefix, 'processed', 'processed'))
+        && (!('visibility' in data) || data.visibility in ['public', 'unlisted', 'private'])
+        && (!('status' in data) || data.status in ['published', 'draft', 'unlisted', 'archived'])
+        && (!('monetizationEnabled' in data) || data.monetizationEnabled is bool)
+        && (!('isMutedAudio' in data) || data.isMutedAudio is bool)
+        && (!('filterStyle' in data) || (data.filterStyle is string && data.filterStyle.size() <= 300))
+        && (!('filterPreset' in data) || (data.filterPreset is string && data.filterPreset.size() <= 64))
+        && (!('cropAspect' in data) || data.cropAspect in ['original', '16:9', '9:16', '1:1', '4:5'])
+        && (!('cropFit' in data) || data.cropFit in ['contain', 'cover'])
+        && (!('trimStart' in data) || ((data.trimStart is int || data.trimStart is float) && data.trimStart >= 0 && data.trimStart <= 30))
+        && (!('trimEnd' in data) || ((data.trimEnd is int || data.trimEnd is float) && data.trimEnd >= 0 && data.trimEnd <= 30))
+        && (!('views' in data) || data.views == 0)
+        && (!('likes' in data) || data.likes == 0)
+        && (!('dislikes' in data) || data.dislikes == 0)
+        && (!('commentsCount' in data) || data.commentsCount == 0)
+        && (!('sharesCount' in data) || data.sharesCount == 0)
+        && (!('isTrending' in data) || data.isTrending == false)
+        && data.createdAt is int
+        && (!('updatedAt' in data) || data.updatedAt is int);
+    }
+
+    function isValidReelCreatorUpdate() {
+      return resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.get('isTrending', false) == resource.data.get('isTrending', false)
+        && request.resource.data.get('views', 0) == resource.data.get('views', 0)
+        && request.resource.data.get('likes', 0) == resource.data.get('likes', 0)
+        && request.resource.data.get('dislikes', 0) == resource.data.get('dislikes', 0)
+        && request.resource.data.get('commentsCount', 0) == resource.data.get('commentsCount', 0)
+        && request.resource.data.get('sharesCount', 0) == resource.data.get('sharesCount', 0)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'description', 'visibility', 'audioTrack', 'audioArtist',
+          'tags', 'hashtags', 'category', 'language', 'monetizationEnabled',
+          'filterStyle', 'filterPreset', 'poster', 'cropAspect', 'cropFit',
+          'trimStart', 'trimEnd', 'isMutedAudio', 'updatedAt'
+        ])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['title'])
+            || (request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 200))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['description'])
+            || (request.resource.data.description is string && request.resource.data.description.size() <= 5000))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['visibility'])
+            || request.resource.data.visibility in ['public', 'unlisted', 'private'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['poster'])
+            || (request.resource.data.poster is string && request.resource.data.poster.size() <= 4096))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['audioTrack'])
+            || (request.resource.data.audioTrack is string && request.resource.data.audioTrack.size() <= 200))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['audioArtist'])
+            || (request.resource.data.audioArtist is string && request.resource.data.audioArtist.size() <= 120))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['category'])
+            || (request.resource.data.category is string && request.resource.data.category.size() <= 100))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['language'])
+            || (request.resource.data.language is string && request.resource.data.language.size() <= 64))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['tags'])
+            || (request.resource.data.tags is list && request.resource.data.tags.size() <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['hashtags'])
+            || (request.resource.data.hashtags is list && request.resource.data.hashtags.size() <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['monetizationEnabled'])
+            || request.resource.data.monetizationEnabled is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isMutedAudio'])
+            || request.resource.data.isMutedAudio is bool)
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['filterStyle'])
+            || (request.resource.data.filterStyle is string && request.resource.data.filterStyle.size() <= 300))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['filterPreset'])
+            || (request.resource.data.filterPreset is string && request.resource.data.filterPreset.size() <= 64))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['cropAspect'])
+            || request.resource.data.cropAspect in ['original', '16:9', '9:16', '1:1', '4:5'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['cropFit'])
+            || request.resource.data.cropFit in ['contain', 'cover'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['trimStart'])
+            || ((request.resource.data.trimStart is int || request.resource.data.trimStart is float) && request.resource.data.trimStart >= 0 && request.resource.data.trimStart <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['trimEnd'])
+            || ((request.resource.data.trimEnd is int || request.resource.data.trimEnd is float) && request.resource.data.trimEnd >= 0 && request.resource.data.trimEnd <= 30))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt'])
+            || request.resource.data.updatedAt is int);
+    }
+
+    match /reels/{reelId} {
+      allow get: if isValidId(reelId) && (
+                   !('visibility' in resource.data)
+                   || resource.data.visibility != 'private'
+                   || (signedIn() && resource.data.ownerId == request.auth.uid)
+                   || isAdmin()
+                 );
+
+      allow list: if !('visibility' in resource.data)
+                  || resource.data.visibility == 'public'
+                  || (signedIn() && resource.data.ownerId == request.auth.uid)
+                  || isAdmin();
+
+      allow create: if (signedIn() && isValidReelCreate(request.resource.data, reelId))
+                    || (isAdmin() && isValidId(reelId));
+
+      allow update: if isValidId(reelId) && ((signedIn() && (
+                      isValidReelCreatorUpdate() ||
+                      isValidReelInteraction(reelId)
+                    )) || isAdmin());
+
+      allow delete: if isValidId(reelId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 4. COMMENTS & REPLIES (Strict 2000-char limit & atomic interaction checks)
+    // =========================================================================
+    function isTargetContentOwner(targetId) {
+      return signedIn() && (
+        (exists(/databases/$(database)/documents/videos/$(targetId)) &&
+          get(/databases/$(database)/documents/videos/$(targetId)).data.ownerId == request.auth.uid) ||
+        (exists(/databases/$(database)/documents/reels/$(targetId)) &&
+          get(/databases/$(database)/documents/reels/$(targetId)).data.ownerId == request.auth.uid)
+      );
+    }
+
+    function isValidCommentReelCounterAtomicity(data, commentId) {
+      return !exists(/databases/$(database)/documents/reels/$(data.targetId))
+        || (
+          data.get('targetType', '') == 'reel'
+          && getAfter(/databases/$(database)/documents/reels/$(data.targetId)).data.commentsCount
+            == get(/databases/$(database)/documents/reels/$(data.targetId)).data.get('commentsCount', 0) + 1
+          && getAfter(/databases/$(database)/documents/reels/$(data.targetId)).data.lastCommentId == commentId
+        );
+    }
+
+    function isValidCommentCreate(data, commentId) {
+      return isValidId(commentId)
+        && data.keys().hasAll(['id', 'targetId', 'userId', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'targetId', 'targetType', 'userId', 'userName', 'authorName',
+          'authorHandle', 'userAvatar', 'authorAvatar', 'content', 'text',
+          'likes', 'dislikes', 'repliesCount', 'isPinned', 'isEdited',
+          'timestamp', 'createdAt'
+        ])
+        && data.id == commentId
+        && data.userId == request.auth.uid
+        && data.targetId is string && data.targetId.size() > 0 && data.targetId.size() <= 128
+        && (!('targetType' in data) || data.targetType in ['video', 'reel'])
+        && (('content' in data) || ('text' in data))
+        && (!('content' in data) || (data.content is string && data.content.size() > 0 && data.content.size() <= 2000))
+        && (!('text' in data) || (data.text is string && data.text.size() > 0 && data.text.size() <= 2000))
+        && (!('authorName' in data) || (data.authorName is string && data.authorName.size() <= 120))
+        && (!('userName' in data) || (data.userName is string && data.userName.size() <= 120))
+        && (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 64))
+        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 4096))
+        && (!('userAvatar' in data) || (data.userAvatar is string && data.userAvatar.size() <= 4096))
+        && (!('timestamp' in data) || (data.timestamp is string && data.timestamp.size() <= 64))
+        && (!('likes' in data) || data.likes == 0)
+        && (!('dislikes' in data) || data.dislikes == 0)
+        && (!('repliesCount' in data) || data.repliesCount == 0)
+        && (!('isPinned' in data) || data.isPinned == false)
+        && (!('isEdited' in data) || data.isEdited == false)
+        && data.createdAt is int
+        && isValidCommentReelCounterAtomicity(data, commentId);
+    }
+
+    function isValidCommentAuthorEdit() {
+      return resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content', 'text', 'isEdited'])
+        && (('content' in request.resource.data) || ('text' in request.resource.data))
+        && (!('content' in request.resource.data) || (request.resource.data.content is string && request.resource.data.content.size() > 0 && request.resource.data.content.size() <= 2000))
+        && (!('text' in request.resource.data) || (request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000))
+        && (!('isEdited' in request.resource.data) || request.resource.data.isEdited == true);
+    }
+
+    function isValidCommentPinUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPinned'])
+        && request.resource.data.isPinned is bool
+        && isTargetContentOwner(resource.data.targetId);
+    }
+
+    match /comments/{commentId} {
+      allow get: if isValidId(commentId);
+      allow list: if true;
+
+      allow create: if signedIn() && isValidCommentCreate(request.resource.data, commentId);
+
+      allow update: if isValidId(commentId) && ((signedIn() && (
+                      isValidCommentAuthorEdit() ||
+                      isValidCommentInteraction(commentId) ||
+                      isValidCommentPinUpdate()
+                    )) || isAdmin());
+
+      allow delete: if isValidId(commentId) && ((signedIn() && (
+                      resource.data.userId == request.auth.uid ||
+                      isTargetContentOwner(resource.data.targetId)
+                    )) || isAdmin());
+
+      match /replies/{replyId} {
+        allow get: if isValidId(commentId) && isValidId(replyId);
+        allow list: if isValidId(commentId);
+
+        allow create: if signedIn()
+                      && isValidId(commentId)
+                      && isValidId(replyId)
+                      && request.resource.data.keys().hasAll(['id', 'commentId', 'userId', 'content', 'createdAt'])
+                      && request.resource.data.keys().hasOnly([
+                        'id', 'commentId', 'userId', 'authorName', 'authorHandle',
+                        'authorAvatar', 'content', 'likes', 'timestamp', 'createdAt'
+                      ])
+                      && request.resource.data.id == replyId
+                      && request.resource.data.commentId == commentId
+                      && request.resource.data.userId == request.auth.uid
+                      && request.resource.data.content is string
+                      && request.resource.data.content.size() > 0
+                      && request.resource.data.content.size() <= 2000
+                      && (!('authorName' in request.resource.data) || (request.resource.data.authorName is string && request.resource.data.authorName.size() <= 120))
+                      && (!('authorHandle' in request.resource.data) || (request.resource.data.authorHandle is string && request.resource.data.authorHandle.size() <= 64))
+                      && (!('authorAvatar' in request.resource.data) || (request.resource.data.authorAvatar is string && request.resource.data.authorAvatar.size() <= 4096))
+                      && (!('timestamp' in request.resource.data) || (request.resource.data.timestamp is string && request.resource.data.timestamp.size() <= 64))
+                      && (!('likes' in request.resource.data) || request.resource.data.likes == 0)
+                      && request.resource.data.createdAt is int
+                      && exists(/databases/$(database)/documents/comments/$(commentId))
+                      && getAfter(/databases/$(database)/documents/comments/$(commentId)).data.repliesCount
+                        == get(/databases/$(database)/documents/comments/$(commentId)).data.get('repliesCount', 0) + 1
+                      && getAfter(/databases/$(database)/documents/comments/$(commentId)).data.lastReplyId == replyId;
+
+        allow update: if isValidId(commentId) && isValidId(replyId) && ((signedIn()
+                        && resource.data.userId == request.auth.uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content'])
+                        && request.resource.data.content is string
+                        && request.resource.data.content.size() > 0
+                        && request.resource.data.content.size() <= 2000) || isAdmin());
+
+        allow delete: if isValidId(commentId) && isValidId(replyId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+      }
+    }
+
+    // =========================================================================
+    // 5. LIKES (UID-bound IDs + atomic video/reel/comment counter sync)
+    // =========================================================================
+    function isValidLikeTargetCreateAtomicity(targetId, likeType) {
+      return (
+        !exists(/databases/$(database)/documents/videos/$(targetId))
+        || (
+          request.resource.data.get('targetType', '') == 'video'
+          && (
+            (likeType == 'like'
+              && getAfter(/databases/$(database)/documents/videos/$(targetId)).data.likes
+                == get(/databases/$(database)/documents/videos/$(targetId)).data.get('likes', 0) + 1)
+            ||
+            (likeType == 'dislike'
+              && getAfter(/databases/$(database)/documents/videos/$(targetId)).data.dislikes
+                == get(/databases/$(database)/documents/videos/$(targetId)).data.get('dislikes', 0) + 1)
+          )
+        )
+      ) && (
+        !exists(/databases/$(database)/documents/reels/$(targetId))
+        || (
+          request.resource.data.get('targetType', '') == 'reel'
+          && (
+            likeType != 'like'
+            || getAfter(/databases/$(database)/documents/reels/$(targetId)).data.likes
+              == get(/databases/$(database)/documents/reels/$(targetId)).data.get('likes', 0) + 1
+          )
+        )
+      ) && (
+        !exists(/databases/$(database)/documents/comments/$(targetId))
+        || (
+          request.resource.data.get('targetType', '') == 'comment'
+          && (
+            (likeType == 'like'
+              && getAfter(/databases/$(database)/documents/comments/$(targetId)).data.likes
+                == get(/databases/$(database)/documents/comments/$(targetId)).data.get('likes', 0) + 1)
+            ||
+            (likeType == 'dislike'
+              && getAfter(/databases/$(database)/documents/comments/$(targetId)).data.dislikes
+                == get(/databases/$(database)/documents/comments/$(targetId)).data.get('dislikes', 0) + 1)
+          )
+        )
+      );
+    }
+
+    function isValidLikeTargetUpdateAtomicity(targetId, prevType, nextType) {
+      return (
+        !exists(/databases/$(database)/documents/videos/$(targetId))
+        || prevType == nextType
+        || (
+          request.resource.data.get('targetType', '') == 'video'
+          && (
+            (nextType == 'like'
+              && getAfter(/databases/$(database)/documents/videos/$(targetId)).data.likes
+                == get(/databases/$(database)/documents/videos/$(targetId)).data.get('likes', 0) + 1)
+            ||
+            (nextType == 'dislike'
+              && getAfter(/databases/$(database)/documents/videos/$(targetId)).data.dislikes
+                == get(/databases/$(database)/documents/videos/$(targetId)).data.get('dislikes', 0) + 1)
+          )
+        )
+      ) && (
+        !exists(/databases/$(database)/documents/reels/$(targetId))
+        || prevType == nextType
+        || request.resource.data.get('targetType', '') == 'reel'
+      ) && (
+        !exists(/databases/$(database)/documents/comments/$(targetId))
+        || prevType == nextType
+        || (
+          request.resource.data.get('targetType', '') == 'comment'
+          && (
+            (nextType == 'like'
+              && getAfter(/databases/$(database)/documents/comments/$(targetId)).data.likes
+                == get(/databases/$(database)/documents/comments/$(targetId)).data.get('likes', 0) + 1)
+            ||
+            (nextType == 'dislike'
+              && getAfter(/databases/$(database)/documents/comments/$(targetId)).data.dislikes
+                == get(/databases/$(database)/documents/comments/$(targetId)).data.get('dislikes', 0) + 1)
+          )
+        )
+      );
+    }
+
+    function isValidLikeTargetDeleteAtomicity(targetId, prevType) {
+      return (
+        !exists(/databases/$(database)/documents/videos/$(targetId))
+        || (
+          (prevType == 'like' && (
+            get(/databases/$(database)/documents/videos/$(targetId)).data.get('likes', 0) == 0 ||
+            getAfter(/databases/$(database)/documents/videos/$(targetId)).data.likes
+              == get(/databases/$(database)/documents/videos/$(targetId)).data.get('likes', 0) - 1
+          ))
+          ||
+          (prevType == 'dislike' && (
+            get(/databases/$(database)/documents/videos/$(targetId)).data.get('dislikes', 0) == 0 ||
+            getAfter(/databases/$(database)/documents/videos/$(targetId)).data.dislikes
+              == get(/databases/$(database)/documents/videos/$(targetId)).data.get('dislikes', 0) - 1
+          ))
+        )
+      ) && (
+        !exists(/databases/$(database)/documents/reels/$(targetId))
+        || prevType != 'like'
+        || get(/databases/$(database)/documents/reels/$(targetId)).data.get('likes', 0) == 0
+        || getAfter(/databases/$(database)/documents/reels/$(targetId)).data.likes
+          == get(/databases/$(database)/documents/reels/$(targetId)).data.get('likes', 0) - 1
+      ) && (
+        !exists(/databases/$(database)/documents/comments/$(targetId))
+        || (
+          (prevType == 'like' && (
+            get(/databases/$(database)/documents/comments/$(targetId)).data.get('likes', 0) == 0 ||
+            getAfter(/databases/$(database)/documents/comments/$(targetId)).data.likes
+              == get(/databases/$(database)/documents/comments/$(targetId)).data.get('likes', 0) - 1
+          ))
+          ||
+          (prevType == 'dislike' && (
+            get(/databases/$(database)/documents/comments/$(targetId)).data.get('dislikes', 0) == 0 ||
+            getAfter(/databases/$(database)/documents/comments/$(targetId)).data.dislikes
+              == get(/databases/$(database)/documents/comments/$(targetId)).data.get('dislikes', 0) - 1
+          ))
+        )
+      );
+    }
+
+    match /likes/{likeId} {
+      allow get: if isValidId(likeId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if signedIn()
+                    && isValidId(likeId)
+                    && request.resource.data.keys().hasAll(['id', 'userId', 'targetId', 'type', 'createdAt'])
+                    && request.resource.data.keys().hasOnly(['id', 'userId', 'targetId', 'targetType', 'type', 'createdAt'])
+                    && request.resource.data.id == likeId
+                    && request.resource.data.userId == request.auth.uid
+                    && isValidId(request.resource.data.targetId)
+                    && request.resource.data.targetId.size() <= 128
+                    && (!('targetType' in request.resource.data) || request.resource.data.targetType in ['video', 'reel', 'comment'])
+                    && request.resource.data.type in ['like', 'dislike']
+                    && request.resource.data.createdAt is int
+                    && likeId == request.auth.uid + '_' + request.resource.data.targetId
+                    && isValidLikeTargetCreateAtomicity(request.resource.data.targetId, request.resource.data.type);
+
+      allow update: if signedIn()
+                    && isValidId(likeId)
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.keys().hasAll(['id', 'userId', 'targetId', 'type', 'createdAt'])
+                    && request.resource.data.keys().hasOnly(['id', 'userId', 'targetId', 'targetType', 'type', 'createdAt'])
+                    && request.resource.data.id == likeId
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.targetId == resource.data.targetId
+                    && (!('targetType' in request.resource.data) || request.resource.data.targetType in ['video', 'reel', 'comment'])
+                    && request.resource.data.type in ['like', 'dislike']
+                    && request.resource.data.createdAt is int
+                    && likeId == request.auth.uid + '_' + request.resource.data.targetId
+                    && isValidLikeTargetUpdateAtomicity(resource.data.targetId, resource.data.type, request.resource.data.type);
+
+      allow delete: if isValidId(likeId) && (
+                      (signedIn()
+                        && resource.data.userId == request.auth.uid
+                        && isValidLikeTargetDeleteAtomicity(resource.data.targetId, resource.data.type))
+                      || isAdmin()
+                    );
+    }
+
+    // =========================================================================
+    // 6. SUBSCRIPTIONS (UID-bound + atomic channel subscribersCount sync)
+    // =========================================================================
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if signedIn()
+                    && isValidId(subscriptionId)
+                    && request.resource.data.keys().hasAll(['id', 'userId', 'channelId', 'createdAt'])
+                    && request.resource.data.keys().hasOnly([
+                      'id', 'userId', 'channelId', 'channelName', 'channelAvatar',
+                      'notificationBell', 'createdAt', 'updatedAt'
+                    ])
+                    && request.resource.data.id == subscriptionId
+                    && request.resource.data.userId == request.auth.uid
+                    && isValidId(request.resource.data.channelId)
+                    && request.resource.data.channelId.size() <= 128
+                    && (!('channelName' in request.resource.data) || (request.resource.data.channelName is string && request.resource.data.channelName.size() <= 120))
+                    && (!('channelAvatar' in request.resource.data) || (request.resource.data.channelAvatar is string && request.resource.data.channelAvatar.size() <= 4096))
+                    && (!('notificationBell' in request.resource.data) || request.resource.data.notificationBell in ['all', 'personalized', 'none'])
+                    && request.resource.data.createdAt is int
+                    && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is int)
+                    && subscriptionId == request.auth.uid + '_' + request.resource.data.channelId
+                    && (
+                      !exists(/databases/$(database)/documents/channels/$(request.resource.data.channelId))
+                      || getAfter(/databases/$(database)/documents/channels/$(request.resource.data.channelId)).data.subscribersCount
+                        == get(/databases/$(database)/documents/channels/$(request.resource.data.channelId)).data.get('subscribersCount', 0) + 1
+                    );
+
+      allow update: if isValidId(subscriptionId) && ((signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.channelId == resource.data.channelId
+                    && subscriptionId == request.auth.uid + '_' + request.resource.data.channelId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['notificationBell', 'channelName', 'channelAvatar', 'updatedAt'])
+                    && (!('notificationBell' in request.resource.data) || request.resource.data.notificationBell in ['all', 'personalized', 'none'])
+                    && (!('channelName' in request.resource.data) || (request.resource.data.channelName is string && request.resource.data.channelName.size() <= 120))
+                    && (!('channelAvatar' in request.resource.data) || (request.resource.data.channelAvatar is string && request.resource.data.channelAvatar.size() <= 4096))
+                    && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is int)) || isAdmin());
+
+      allow delete: if isValidId(subscriptionId) && (
+                      (signedIn()
+                        && resource.data.userId == request.auth.uid
+                        && (
+                          !exists(/databases/$(database)/documents/channels/$(resource.data.channelId))
+                          || get(/databases/$(database)/documents/channels/$(resource.data.channelId)).data.get('subscribersCount', 0) == 0
+                          || getAfter(/databases/$(database)/documents/channels/$(resource.data.channelId)).data.subscribersCount
+                            == get(/databases/$(database)/documents/channels/$(resource.data.channelId)).data.get('subscribersCount', 0) - 1
+                        ))
+                      || isAdmin()
+                    );
+    }
+
+    // =========================================================================
+    // 7. FOLLOWERS (UID-bound + atomic channel followersCount sync)
+    // =========================================================================
+    match /followers/{followerId} {
+      allow get: if isValidId(followerId) && signedIn() && (resource == null || resource.data.followerId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.followerId == request.auth.uid || isAdmin());
+
+      allow create: if signedIn()
+                    && isValidId(followerId)
+                    && request.resource.data.keys().hasAll(['id', 'followerId', 'creatorId', 'createdAt'])
+                    && request.resource.data.keys().hasOnly(['id', 'followerId', 'creatorId', 'createdAt'])
+                    && request.resource.data.id == followerId
+                    && request.resource.data.followerId == request.auth.uid
+                    && isValidId(request.resource.data.creatorId)
+                    && request.resource.data.creatorId.size() <= 128
+                    && request.resource.data.createdAt is int
+                    && followerId == request.auth.uid + '_' + request.resource.data.creatorId
+                    && (
+                      !exists(/databases/$(database)/documents/channels/$(request.resource.data.creatorId))
+                      || getAfter(/databases/$(database)/documents/channels/$(request.resource.data.creatorId)).data.followersCount
+                        == get(/databases/$(database)/documents/channels/$(request.resource.data.creatorId)).data.get('followersCount', 0) + 1
+                    );
+
+      allow update: if false;
+
+      allow delete: if isValidId(followerId) && (
+                      (signedIn()
+                        && resource.data.followerId == request.auth.uid
+                        && (
+                          !exists(/databases/$(database)/documents/channels/$(resource.data.creatorId))
+                          || get(/databases/$(database)/documents/channels/$(resource.data.creatorId)).data.get('followersCount', 0) == 0
+                          || getAfter(/databases/$(database)/documents/channels/$(resource.data.creatorId)).data.followersCount
+                            == get(/databases/$(database)/documents/channels/$(resource.data.creatorId)).data.get('followersCount', 0) - 1
+                        ))
+                      || isAdmin()
+                    );
+    }
+
+    // =========================================================================
+    // 8. NOTIFICATIONS (Strict self-create or admin; cross-user via server API)
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if (signedIn()
+                    && isValidId(notificationId)
+                    && request.resource.data.keys().hasAll(['id', 'userId', 'type', 'title', 'message', 'read', 'createdAt'])
+                    && request.resource.data.keys().hasOnly([
+                      'id', 'userId', 'senderId', 'fromUserId', 'type', 'title', 'message',
+                      'avatar', 'thumbnailUrl', 'videoId', 'channelId', 'read', 'timestamp', 'createdAt'
+                    ])
+                    && request.resource.data.id == notificationId
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.get('senderId', request.auth.uid) == request.auth.uid
+                    && request.resource.data.get('fromUserId', request.auth.uid) == request.auth.uid
+                    && request.resource.data.type in ['upload', 'reply', 'milestone', 'subscription']
+                    && request.resource.data.title is string
+                    && request.resource.data.title.size() > 0
+                    && request.resource.data.title.size() <= 140
+                    && request.resource.data.message is string
+                    && request.resource.data.message.size() > 0
+                    && request.resource.data.message.size() <= 500
+                    && request.resource.data.read == false
+                    && request.resource.data.createdAt is int) || (isAdmin() && isValidId(notificationId));
+
+      allow update: if isValidId(notificationId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+                    && request.resource.data.read is bool;
+
+      allow delete: if isValidId(notificationId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 9. WATCH HISTORY (isValidId + strict schema & size limits)
+    // =========================================================================
+    function isValidWatchHistoryDoc(data, historyId) {
+      return isValidId(historyId)
+        && data.keys().hasAll(['id', 'userId', 'videoId', 'watchedAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'videoId', 'videoTitle', 'videoPoster',
+          'videoDuration', 'progressSeconds', 'completed', 'watchedAt'
+        ])
+        && data.id == historyId
+        && data.userId == request.auth.uid
+        && isValidId(data.videoId)
+        && data.videoId.size() <= 128
+        && historyId == request.auth.uid + '_' + data.videoId
+        && (!('videoTitle' in data) || (data.videoTitle is string && data.videoTitle.size() <= 300))
+        && (!('videoPoster' in data) || (data.videoPoster is string && data.videoPoster.size() <= 4096))
+        && (!('videoDuration' in data) || ((data.videoDuration is int || data.videoDuration is float) && data.videoDuration >= 0 && data.videoDuration <= 864000))
+        && (!('progressSeconds' in data) || ((data.progressSeconds is int || data.progressSeconds is float) && data.progressSeconds >= 0 && data.progressSeconds <= 864000))
+        && (!('completed' in data) || data.completed is bool)
+        && data.watchedAt is int && data.watchedAt > 0;
+    }
+
+    match /watchHistory/{historyId} {
+      allow get: if isValidId(historyId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && isValidWatchHistoryDoc(request.resource.data, historyId);
+      allow update: if isValidId(historyId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && isValidWatchHistoryDoc(request.resource.data, historyId)
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.videoId == resource.data.videoId;
+      allow delete: if isValidId(historyId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 9B. WATCH LATER (UID-bound cross-device sync)
+    // =========================================================================
+    function isValidWatchLaterDoc(data, docId) {
+      return isValidId(docId)
+        && data.keys().hasAll(['id', 'userId', 'videoId', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'videoId', 'createdAt'])
+        && data.id == docId
+        && data.userId == request.auth.uid
+        && isValidId(data.videoId)
+        && data.videoId.size() <= 128
+        && docId == request.auth.uid + '_' + data.videoId
+        && data.createdAt is int && data.createdAt > 0;
+    }
+
+    match /watchLater/{watchLaterId} {
+      allow get: if isValidId(watchLaterId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && isValidWatchLaterDoc(request.resource.data, watchLaterId);
+      allow update: if isValidId(watchLaterId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && isValidWatchLaterDoc(request.resource.data, watchLaterId)
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.videoId == resource.data.videoId;
+      allow delete: if isValidId(watchLaterId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 9C. SAVED REELS (UID-bound cross-device sync)
+    // =========================================================================
+    function isValidSavedReelDoc(data, docId) {
+      return isValidId(docId)
+        && data.keys().hasAll(['id', 'userId', 'reelId', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'reelId', 'createdAt'])
+        && data.id == docId
+        && data.userId == request.auth.uid
+        && isValidId(data.reelId)
+        && data.reelId.size() <= 128
+        && docId == request.auth.uid + '_' + data.reelId
+        && data.createdAt is int && data.createdAt > 0;
+    }
+
+    match /savedReels/{savedReelId} {
+      allow get: if isValidId(savedReelId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && isValidSavedReelDoc(request.resource.data, savedReelId);
+      allow update: if isValidId(savedReelId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && isValidSavedReelDoc(request.resource.data, savedReelId)
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.reelId == resource.data.reelId;
+      allow delete: if isValidId(savedReelId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 9D. BOOKMARKS (Timestamped video bookmarks synced per user)
+    // =========================================================================
+    function isValidBookmarkDoc(data, bookmarkId) {
+      return isValidId(bookmarkId)
+        && data.keys().hasAll(['id', 'userId', 'videoId', 'timestampSeconds', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'videoId', 'timestampSeconds', 'label', 'note', 'createdAt', 'updatedAt'
+        ])
+        && data.id == bookmarkId
+        && data.userId == request.auth.uid
+        && isValidId(data.videoId)
+        && data.videoId.size() <= 128
+        && (data.timestampSeconds is int || data.timestampSeconds is float)
+        && data.timestampSeconds >= 0 && data.timestampSeconds <= 864000
+        && (!('label' in data) || (data.label is string && data.label.size() <= 120))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 500))
+        && data.createdAt is int && data.createdAt > 0
+        && (!('updatedAt' in data) || (data.updatedAt is int && data.updatedAt > 0));
+    }
+
+    match /bookmarks/{bookmarkId} {
+      allow get: if isValidId(bookmarkId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && isValidBookmarkDoc(request.resource.data, bookmarkId);
+      allow update: if isValidId(bookmarkId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && isValidBookmarkDoc(request.resource.data, bookmarkId)
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.videoId == resource.data.videoId
+                    && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isValidId(bookmarkId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 10. PLAYLISTS (isValidId + strict schema, array limits & privacy fix)
+    // =========================================================================
+    function isValidPlaylistDoc(data, playlistId) {
+      return isValidId(playlistId)
+        && data.keys().hasAll(['id', 'userId', 'title', 'isPublic', 'videoIds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'title', 'description', 'isPublic', 'isPrivate',
+          'videoIds', 'thumbnailUrl', 'videoCount', 'createdAt', 'updatedAt'
+        ])
+        && data.id == playlistId
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 150
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && data.isPublic is bool
+        && (!('isPrivate' in data) || (data.isPrivate is bool && data.isPrivate == !data.isPublic))
+        && data.videoIds is list
+        && data.videoIds.size() <= 500
+        && (data.videoIds.size() == 0 || (data.videoIds[0] is string && data.videoIds[0].size() > 0 && data.videoIds[0].size() <= 128))
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 2048))
+        && (!('videoCount' in data) || (data.videoCount is int && data.videoCount == data.videoIds.size()))
+        && data.createdAt is int
+        && data.updatedAt is int;
+    }
+
+    match /playlists/{playlistId} {
+      allow get: if isValidId(playlistId) && (
+                   (resource.data.isPublic == true && (!('isPrivate' in resource.data) || resource.data.isPrivate == false))
+                   || (signedIn() && resource.data.userId == request.auth.uid)
+                   || isAdmin()
+                 );
+      allow list: if (resource.data.isPublic == true && (!('isPrivate' in resource.data) || resource.data.isPrivate == false))
+                  || (signedIn() && resource.data.userId == request.auth.uid)
+                  || isAdmin();
+      allow create: if signedIn() && isValidPlaylistDoc(request.resource.data, playlistId);
+      allow update: if isValidId(playlistId) && ((
+                      signedIn()
+                      && resource.data.userId == request.auth.uid
+                      && isValidPlaylistDoc(request.resource.data, playlistId)
+                      && request.resource.data.id == resource.data.id
+                      && request.resource.data.userId == resource.data.userId
+                      && request.resource.data.createdAt == resource.data.createdAt
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'title', 'description', 'isPublic', 'isPrivate',
+                        'videoIds', 'thumbnailUrl', 'videoCount', 'updatedAt'
+                      ])
+                    ) || isAdmin());
+      allow delete: if isValidId(playlistId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 11. ANALYTICS (isValidId + strict metric bounds & key allowlists)
+    // =========================================================================
+    function isValidAnalyticsDoc(data, analyticsId) {
+      return isValidId(analyticsId)
+        && data.keys().hasAll(['id', 'videoId', 'userId', 'timestamp'])
+        && data.keys().hasOnly([
+          'id', 'videoId', 'userId', 'views', 'watchTimeSeconds',
+          'impressions', 'engagementRate', 'bufferEvents',
+          'rebufferingDurationMs', 'timestamp'
+        ])
+        && data.id == analyticsId
+        && isValidId(data.videoId) && data.videoId.size() <= 128
+        && data.userId == request.auth.uid
+        && (!('views' in data) || (data.views is int && data.views >= 0 && data.views <= 10))
+        && (!('watchTimeSeconds' in data) || ((data.watchTimeSeconds is int || data.watchTimeSeconds is float) && data.watchTimeSeconds >= 0 && data.watchTimeSeconds <= 86400))
+        && (!('impressions' in data) || (data.impressions is int && data.impressions >= 0 && data.impressions <= 100))
+        && (!('engagementRate' in data) || ((data.engagementRate is int || data.engagementRate is float) && data.engagementRate >= 0 && data.engagementRate <= 100))
+        && (!('bufferEvents' in data) || (data.bufferEvents is int && data.bufferEvents >= 0 && data.bufferEvents <= 1000))
+        && (!('rebufferingDurationMs' in data) || ((data.rebufferingDurationMs is int || data.rebufferingDurationMs is float) && data.rebufferingDurationMs >= 0 && data.rebufferingDurationMs <= 3600000))
+        && data.timestamp is int && data.timestamp > 0;
+    }
+
+    match /analytics/{analyticsId} {
+      allow get: if isValidId(analyticsId) && (isAdmin() || (signedIn() && (resource == null || resource.data.userId == request.auth.uid)));
+      allow list: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow create: if (signedIn() && isValidAnalyticsDoc(request.resource.data, analyticsId))
+                    || (isAdmin() && isValidId(analyticsId));
+      allow update, delete: if isValidId(analyticsId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 12. REPORTS (isValidId + strict payload, status & size validation)
+    // =========================================================================
+    function isValidReportDoc(data, reportId) {
+      return isValidId(reportId)
+        && data.keys().hasAll(['id', 'userId', 'targetId', 'targetType', 'reason', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'targetId', 'targetType', 'reason', 'details', 'status', 'createdAt'
+        ])
+        && data.id == reportId
+        && data.userId == request.auth.uid
+        && isValidId(data.targetId) && data.targetId.size() <= 128
+        && data.targetType in ['video', 'reel', 'comment', 'user', 'dm_message']
+        && data.reason is string && data.reason.size() > 0 && data.reason.size() <= 200
+        && (!('details' in data) || (data.details is string && data.details.size() <= 2000))
+        && data.status == 'pending'
+        && data.createdAt is int && data.createdAt > 0;
+    }
+
+    match /reports/{reportId} {
+      allow create: if signedIn() && isValidReportDoc(request.resource.data, reportId);
+      allow get: if isValidId(reportId) && (isAdmin() || (signedIn() && (resource == null || resource.data.userId == request.auth.uid)));
+      allow list: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow update, delete: if isValidId(reportId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 13. CATEGORIES
+    // =========================================================================
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow write: if isValidId(categoryId) && isAdmin();
+    }
+
+    // =========================================================================
+    // 14. SEARCH HISTORY (isValidId + strict schema & query size limit)
+    // =========================================================================
+    function isValidSearchHistoryDoc(data, searchId) {
+      return isValidId(searchId)
+        && data.keys().hasAll(['id', 'userId', 'query', 'timestamp'])
+        && data.keys().hasOnly(['id', 'userId', 'query', 'timestamp'])
+        && data.id == searchId
+        && data.userId == request.auth.uid
+        && data.query is string && data.query.size() > 0 && data.query.size() <= 300
+        && data.timestamp is int && data.timestamp > 0;
+    }
+
+    match /searchHistory/{searchId} {
+      allow get: if isValidId(searchId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && isValidSearchHistoryDoc(request.resource.data, searchId);
+      allow update: if isValidId(searchId)
+                    && signedIn()
+                    && resource.data.userId == request.auth.uid
+                    && isValidSearchHistoryDoc(request.resource.data, searchId)
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['query', 'timestamp']);
+      allow delete: if isValidId(searchId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    // =========================================================================
+    // 15. SERVER-MANAGED RBAC, MONETIZATION, VIEW LOGS & TEST CONNECTION
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /userRoles/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /revenueLedger/{entryId} {
+      allow get: if isValidId(entryId) && ((signedIn() && (resource == null || resource.data.creatorUid == request.auth.uid)) || isAdmin());
+      allow list: if (signedIn() && resource.data.creatorUid == request.auth.uid) || isAdmin();
+      allow write: if false;
+    }
+
+    match /payoutProfiles/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /withdrawalRequests/{requestId} {
+      allow get: if isValidId(requestId) && ((signedIn() && (resource == null || resource.data.creatorUid == request.auth.uid)) || isAdmin());
+      allow list: if (signedIn() && resource.data.creatorUid == request.auth.uid) || isAdmin();
+      allow write: if false;
+    }
+
+    match /withdrawalLocks/{uid} {
+      allow read, write: if false;
+    }
+
+    match /viewLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if docId == 'connection' || isAdmin();
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // =========================================================================
+    // 16. DIRECT MESSAGING (PARTICIPANTS-ONLY CONVERSATIONS, PRESENCE, BLOCKS)
+    // =========================================================================
+    function isConversationParticipant(conversationId) {
+      let convPath = /databases/$(database)/documents/conversations/$(conversationId);
+      return signedIn()
+        && exists(convPath)
+        && request.auth.uid in get(convPath).data.participantIds;
+    }
+
+    function isBlockedPair(blockerId, blockedId) {
+      return exists(/databases/$(database)/documents/dmBlocks/$(blockerId + '__' + blockedId));
+    }
+
+    function isValidDirectConversationCreate(conversationId) {
+      let d = request.resource.data;
+      return signedIn()
+        && isValidId(conversationId)
+        && d.keys().hasAll([
+          'id', 'participantIds', 'participantProfiles', 'status', 'initiatorId',
+          'requestAcceptedBy', 'lastMessageText', 'lastMessageType', 'lastMessageAt',
+          'unreadCounts', 'lastReadAt', 'lastDeliveredAt', 'typing', 'mutedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'id', 'participantIds', 'participantProfiles', 'status', 'initiatorId',
+          'requestAcceptedBy', 'lastMessageId', 'lastMessageText', 'lastMessageType',
+          'lastMessageSenderId', 'lastMessageAt', 'unreadCounts', 'lastReadAt',
+          'lastDeliveredAt', 'typing', 'mutedBy', 'hiddenFor', 'createdAt', 'updatedAt'
+        ])
+        && d.id == conversationId
+        && d.participantIds is list
+        && d.participantIds.size() == 2
+        && d.participantIds[0] is string
+        && d.participantIds[1] is string
+        && d.participantIds[0] != d.participantIds[1]
+        && d.participantIds[0] < d.participantIds[1]
+        && conversationId == ('dm_' + d.participantIds[0] + '_' + d.participantIds[1])
+        && request.auth.uid in d.participantIds
+        && d.initiatorId == request.auth.uid
+        && d.status in ['active', 'request']
+        && d.lastMessageText is string
+        && d.lastMessageText.size() <= 200
+        && d.lastMessageType in ['text', 'image', 'video', 'video_share', 'reel_share', 'unsent', 'none']
+        && d.participantProfiles is map
+        && d.participantProfiles.size() == 2
+        && d.unreadCounts is map
+        && d.lastReadAt is map
+        && d.lastDeliveredAt is map
+        && d.typing is map
+        && d.mutedBy is list
+        && d.createdAt is int
+        && d.updatedAt is int
+        && !isBlockedPair(d.participantIds[0], d.participantIds[1])
+        && !isBlockedPair(d.participantIds[1], d.participantIds[0]);
+    }
+
+    function isValidDirectConversationUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return signedIn()
+        && request.auth.uid in resource.data.participantIds
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.participantIds == resource.data.participantIds
+        && request.resource.data.initiatorId == resource.data.initiatorId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && changed.hasOnly([
+          'status', 'requestAcceptedBy', 'lastMessageId', 'lastMessageText',
+          'lastMessageType', 'lastMessageSenderId', 'lastMessageAt',
+          'unreadCounts', 'lastReadAt', 'lastDeliveredAt', 'typing',
+          'mutedBy', 'hiddenFor', 'updatedAt'
+        ])
+        && (!changed.hasAny(['lastMessageText']) || (
+          request.resource.data.lastMessageText is string
+          && request.resource.data.lastMessageText.size() <= 200
+        ))
+        && (!changed.hasAny(['lastMessageType']) || (
+          request.resource.data.lastMessageType in [
+            'text', 'image', 'video', 'video_share', 'reel_share', 'unsent', 'none'
+          ]
+        ))
+        && (!changed.hasAny(['status']) || (
+          (resource.data.status == 'request'
+            && request.resource.data.status == 'active'
+            && request.auth.uid != resource.data.initiatorId)
+          || request.resource.data.status == resource.data.status
+        ))
+        && (!changed.hasAny(['mutedBy']) || (
+          request.resource.data.mutedBy is list
+          && request.resource.data.mutedBy.toSet().difference(resource.data.mutedBy.toSet()).hasOnly([request.auth.uid])
+          && resource.data.mutedBy.toSet().difference(request.resource.data.mutedBy.toSet()).hasOnly([request.auth.uid])
+        ))
+        && (!changed.hasAny(['hiddenFor']) || (
+          request.resource.data.hiddenFor is list
+          && request.resource.data.hiddenFor.size() <= 2
+          && request.resource.data.hiddenFor.toSet().difference(resource.data.get('hiddenFor', []).toSet()).hasOnly([request.auth.uid])
+        ));
+    }
+
+    function isValidDmMessageCreate(conversationId, messageId) {
+      let d = request.resource.data;
+      let convPath = /databases/$(database)/documents/conversations/$(conversationId);
+      return signedIn()
+        && isValidId(messageId)
+        && exists(convPath)
+        && request.auth.uid in get(convPath).data.participantIds
+        && d.recipientId in get(convPath).data.participantIds
+        && d.recipientId != request.auth.uid
+        && !isBlockedPair(request.auth.uid, d.recipientId)
+        && !isBlockedPair(d.recipientId, request.auth.uid)
+        && d.keys().hasAll([
+          'id', 'conversationId', 'senderId', 'recipientId', 'type', 'text',
+          'reactions', 'deletedFor', 'unsent', 'createdAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'id', 'conversationId', 'senderId', 'recipientId', 'type', 'text',
+          'mediaUrl', 'mediaStoragePath', 'mediaMimeType', 'mediaName', 'mediaSize',
+          'sharedContent', 'replyTo', 'reactions', 'deletedFor', 'unsent',
+          'clientId', 'createdAt', 'updatedAt'
+        ])
+        && d.id == messageId
+        && d.conversationId == conversationId
+        && d.senderId == request.auth.uid
+        && d.type in ['text', 'image', 'video', 'video_share', 'reel_share']
+        && d.text is string
+        && d.text.size() <= 2000
+        && (d.type != 'text' || d.text.size() > 0)
+        && (!('mediaUrl' in d) || (d.mediaUrl is string && d.mediaUrl.matches('^https://.*')))
+        && (!('mediaSize' in d) || (
+          d.mediaSize is int
+          && ((d.type == 'image' && d.mediaSize <= 5242880)
+            || (d.type == 'video' && d.mediaSize <= 52428800))
+        ))
+        && d.reactions is map
+        && d.reactions.size() == 0
+        && d.deletedFor is list
+        && d.deletedFor.size() == 0
+        && d.unsent == false
+        && d.createdAt is int
+        && d.updatedAt is int;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if signedIn() && (
+        (resource == null && conversationId.matches('^dm_(' + request.auth.uid + '_[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+_' + request.auth.uid + ')$'))
+        || (resource != null && request.auth.uid in resource.data.participantIds)
+        || isAdmin()
+      );
+      allow list: if signedIn() && request.auth.uid in resource.data.participantIds;
+      allow create: if isValidDirectConversationCreate(conversationId);
+      allow update: if isValidDirectConversationUpdate();
+      allow delete: if signedIn() && (
+        (resource.data.status == 'request' && request.auth.uid in resource.data.participantIds)
+        || isAdmin()
+      );
+
+      match /messages/{messageId} {
+        allow get, list: if isConversationParticipant(conversationId);
+        allow create: if isValidDmMessageCreate(conversationId, messageId);
+        allow update: if isConversationParticipant(conversationId)
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.conversationId == resource.data.conversationId
+          && request.resource.data.senderId == resource.data.senderId
+          && request.resource.data.recipientId == resource.data.recipientId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && (
+            (request.auth.uid == resource.data.senderId
+              && request.resource.data.unsent == true
+              && request.resource.data.text == ''
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'unsent', 'text', 'mediaUrl', 'mediaStoragePath', 'mediaMimeType',
+                'mediaName', 'mediaSize', 'sharedContent', 'reactions', 'updatedAt'
+              ]))
+            || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+              && request.resource.data.reactions.diff(resource.data.reactions).affectedKeys().hasOnly([request.auth.uid]))
+            || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedFor', 'updatedAt'])
+              && request.resource.data.deletedFor is list
+              && request.resource.data.deletedFor.hasAll(resource.data.deletedFor)
+              && request.resource.data.deletedFor.toSet().difference(resource.data.deletedFor.toSet()).hasOnly([request.auth.uid]))
+          );
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /dmPresence/{uid} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create, update: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'online', 'lastSeen', 'showActivityStatus',
+          'showOnlineStatus', 'showLastActive', 'showTypingIndicators',
+          'showReadReceipts', 'allowMessageRequests', 'allowUnknownRequests',
+          'allowGroupInvites', 'dmNotificationsEnabled',
+          'updatedAt'
+        ])
+        && (!('online' in request.resource.data) || request.resource.data.online is bool)
+        && (!('lastSeen' in request.resource.data) || request.resource.data.lastSeen is int)
+        && (!('showActivityStatus' in request.resource.data) || request.resource.data.showActivityStatus is bool)
+        && (!('showOnlineStatus' in request.resource.data) || request.resource.data.showOnlineStatus is bool)
+        && (!('showLastActive' in request.resource.data) || request.resource.data.showLastActive is bool)
+        && (!('showTypingIndicators' in request.resource.data) || request.resource.data.showTypingIndicators is bool)
+        && (!('showReadReceipts' in request.resource.data) || request.resource.data.showReadReceipts is bool)
+        && (!('allowUnknownRequests' in request.resource.data) || request.resource.data.allowUnknownRequests is bool)
+        && (!('dmNotificationsEnabled' in request.resource.data) || request.resource.data.dmNotificationsEnabled is bool)
+        && (!('allowMessageRequests' in request.resource.data) || request.resource.data.allowMessageRequests in ['everyone', 'following', 'none'])
+        && (!('allowGroupInvites' in request.resource.data) || request.resource.data.allowGroupInvites in ['everyone', 'following', 'none'])
+        && request.resource.data.updatedAt is int;
+      allow delete: if isOwner(uid) || isAdmin();
+
+      // Strictly private per-user DM safety settings (never readable by other users)
+      match /private/{docId} {
+        allow get: if isOwner(uid) || isAdmin();
+        allow list: if false;
+        allow create, update: if isOwner(uid)
+          && docId == 'settings'
+          && request.resource.data.uid == uid
+          && request.resource.data.keys().hasOnly(['uid', 'restrictedUserIds', 'updatedAt'])
+          && request.resource.data.restrictedUserIds is list
+          && request.resource.data.restrictedUserIds.size() <= 200
+          && (request.resource.data.restrictedUserIds.size() == 0 || (
+            request.resource.data.restrictedUserIds[0] is string
+            && request.resource.data.restrictedUserIds[0].size() <= 128
+          ))
+          && request.resource.data.updatedAt is int;
+        allow delete: if isOwner(uid) || isAdmin();
+      }
+    }
+
+    match /dmBlocks/{blockId} {
+      allow get: if signedIn() && (
+        blockId.matches('^' + request.auth.uid + '__[a-zA-Z0-9_-]+$')
+        || blockId.matches('^[a-zA-Z0-9_-]+__' + request.auth.uid + '$')
+        || (resource != null && (resource.data.blockerId == request.auth.uid || resource.data.blockedId == request.auth.uid))
+        || isAdmin()
+      );
+      allow list: if signedIn() && resource.data.blockerId == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['id', 'blockerId', 'blockedId', 'createdAt'])
+        && request.resource.data.blockerId == request.auth.uid
+        && request.resource.data.blockedId is string
+        && request.resource.data.blockedId != request.auth.uid
+        && blockId == (request.resource.data.blockerId + '__' + request.resource.data.blockedId)
+        && request.resource.data.id == blockId
+        && request.resource.data.createdAt is int;
+      allow update: if false;
+      allow delete: if signedIn() && (
+        resource.data.blockerId == request.auth.uid
+        || isAdmin()
+      );
+    }
+
+    // =========================================================================
+    // 17. WEBRTC AUDIO & VIDEO CALL SIGNALING (PARTICIPANTS ONLY)
+    // =========================================================================
+    function isCallParticipant(callId) {
+      let callPath = /databases/$(database)/documents/calls/$(callId);
+      return signedIn()
+        && exists(callPath)
+        && request.auth.uid in get(callPath).data.participantIds;
+    }
+
+    function isValidCallCreate(callId) {
+      let d = request.resource.data;
+      let convPath = /databases/$(database)/documents/conversations/$(d.conversationId);
+      return signedIn()
+        && isValidId(callId)
+        && d.keys().hasAll([
+          'id', 'conversationId', 'participantIds', 'callerId', 'calleeId',
+          'callerProfile', 'calleeProfile', 'mode', 'status', 'offer',
+          'createdAt', 'updatedAt', 'expiresAt'
+        ])
+        && d.keys().hasOnly([
+          'id', 'conversationId', 'participantIds', 'callerId', 'calleeId',
+          'callerProfile', 'calleeProfile', 'mode', 'status', 'offer', 'answer',
+          'endReason', 'createdAt', 'updatedAt', 'answeredAt', 'endedAt', 'expiresAt'
+        ])
+        && d.id == callId
+        && isValidId(d.conversationId)
+        && d.participantIds is list
+        && d.participantIds.size() == 2
+        && d.participantIds[0] is string
+        && d.participantIds[1] is string
+        && d.participantIds[0] < d.participantIds[1]
+        && request.auth.uid in d.participantIds
+        && d.callerId == request.auth.uid
+        && d.calleeId in d.participantIds
+        && d.calleeId != request.auth.uid
+        && exists(convPath)
+        && request.auth.uid in get(convPath).data.participantIds
+        && d.calleeId in get(convPath).data.participantIds
+        && !isBlockedPair(d.callerId, d.calleeId)
+        && !isBlockedPair(d.calleeId, d.callerId)
+        && d.mode in ['audio', 'video']
+        && d.status == 'ringing'
+        && d.callerProfile is map
+        && d.calleeProfile is map
+        && d.callerProfile.uid == d.callerId
+        && d.calleeProfile.uid == d.calleeId
+        && d.offer is map
+        && d.offer.type == 'offer'
+        && d.offer.sdp is string
+        && d.offer.sdp.size() > 0
+        && d.offer.sdp.size() <= 65536
+        && d.createdAt is int
+        && d.updatedAt is int
+        && d.expiresAt is int
+        && d.expiresAt > d.createdAt
+        && d.expiresAt <= d.createdAt + 120000;
+    }
+
+    function isValidIceCandidateCreate(candidateId) {
+      let d = request.resource.data;
+      return isValidId(candidateId)
+        && d.keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment', 'createdAt'])
+        && d.candidate is string
+        && d.candidate.size() > 0
+        && d.candidate.size() <= 4096
+        && d.createdAt is int;
+    }
+
+    match /calls/{callId} {
+      allow get: if signedIn() && (
+        resource == null
+        || request.auth.uid in resource.data.participantIds
+      );
+      allow list: if signedIn() && request.auth.uid in resource.data.participantIds;
+      allow create: if isValidCallCreate(callId);
+      allow update: if signedIn()
+        && request.auth.uid in resource.data.participantIds
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.conversationId == resource.data.conversationId
+        && request.resource.data.participantIds == resource.data.participantIds
+        && request.resource.data.callerId == resource.data.callerId
+        && request.resource.data.calleeId == resource.data.calleeId
+        && request.resource.data.mode == resource.data.mode
+        && request.resource.data.offer == resource.data.offer
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (resource.data.status == 'ringing'
+            && request.auth.uid == resource.data.calleeId
+            && request.resource.data.status == 'accepted'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'answer', 'answeredAt', 'updatedAt'])
+            && request.resource.data.answer is map
+            && request.resource.data.answer.type == 'answer'
+            && request.resource.data.answer.sdp is string
+            && request.resource.data.answer.sdp.size() <= 65536)
+          || (resource.data.status in ['ringing', 'accepted']
+            && request.resource.data.status in ['rejected', 'missed', 'ended', 'failed']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'endReason', 'endedAt', 'updatedAt'])
+            && (!('endReason' in request.resource.data)
+              || request.resource.data.endReason == null
+              || request.resource.data.endReason in ['completed', 'rejected', 'missed', 'cancelled', 'busy', 'network_error', 'permission_denied']))
+        );
+      allow delete: if false;
+
+      match /callerCandidates/{candidateId} {
+        allow get, list: if isCallParticipant(callId);
+        allow create: if isCallParticipant(callId)
+          && request.auth.uid == get(/databases/$(database)/documents/calls/$(callId)).data.callerId
+          && isValidIceCandidateCreate(candidateId);
+        allow update, delete: if false;
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow get, list: if isCallParticipant(callId);
+        allow create: if isCallParticipant(callId)
+          && request.auth.uid == get(/databases/$(database)/documents/calls/$(callId)).data.calleeId
+          && isValidIceCandidateCreate(candidateId);
+        allow update, delete: if false;
+      }
+    }
+
+    // =========================================================================
+    // 18. STORIES (24-HOUR EPHEMERAL MEDIA, ZERO-TRUST PRIVACY, VIEWERS, REPLIES)
+    // =========================================================================
+    function isStoryOwnerData(data) {
+      return signedIn() && data.ownerId == request.auth.uid;
+    }
+
+    function isStoryParentOwner(storyId) {
+      let sp = /databases/$(database)/documents/stories/$(storyId);
+      return signedIn() && exists(sp) && get(sp).data.ownerId == request.auth.uid;
+    }
+
+    function isStoryParentOwnerNowOrAfter(storyId) {
+      let sp = /databases/$(database)/documents/stories/$(storyId);
+      return signedIn() && (
+        (exists(sp) && get(sp).data.ownerId == request.auth.uid)
+        || (existsAfter(sp) && getAfter(sp).data.ownerId == request.auth.uid)
+      );
+    }
+
+    function isStoryUnexpiredData(data) {
+      return data.expiresAt is int && data.expiresAt > request.time.toMillis();
+    }
+
+    function isStoryNotBlocked(ownerId) {
+      return !isBlockedPair(ownerId, request.auth.uid) && !isBlockedPair(request.auth.uid, ownerId);
+    }
+
+    function isStoryFollower(channelId, ownerId) {
+      return signedIn() && (
+        exists(/databases/$(database)/documents/followers/$(request.auth.uid + '_' + channelId))
+        || exists(/databases/$(database)/documents/followers/$(request.auth.uid + '_' + ownerId))
+      );
+    }
+
+    function isStoryHiddenFromCurrentUser(storyId) {
+      return signedIn() && exists(/databases/$(database)/documents/stories/$(storyId)/hiddenViewers/$(request.auth.uid));
+    }
+
+    function isStoryAllowedCloseFriend(storyId) {
+      return signedIn() && exists(/databases/$(database)/documents/stories/$(storyId)/allowedViewers/$(request.auth.uid));
+    }
+
+    function canReadStoryData(storyId, data) {
+      return isStoryOwnerData(data)
+        || isAdmin()
+        || (
+          isStoryUnexpiredData(data)
+          && data.visibility != 'private'
+          && (
+            (!signedIn() && data.visibility == 'public')
+            || (
+              signedIn()
+              && isStoryNotBlocked(data.ownerId)
+              && !isStoryHiddenFromCurrentUser(storyId)
+              && (
+                data.visibility == 'public'
+                || (data.visibility == 'followers' && isStoryFollower(data.channelId, data.ownerId))
+                || (data.visibility == 'close_friends' && isStoryAllowedCloseFriend(storyId))
+              )
+            )
+          )
+        );
+    }
+
+    function canAccessStoryById(storyId) {
+      let sp = /databases/$(database)/documents/stories/$(storyId);
+      return signedIn() && exists(sp) && canReadStoryData(storyId, get(sp).data);
+    }
+
+    function canReplyToStoryById(storyId) {
+      let sp = /databases/$(database)/documents/stories/$(storyId);
+      return signedIn()
+        && exists(sp)
+        && get(sp).data.ownerId != request.auth.uid
+        && canReadStoryData(storyId, get(sp).data)
+        && (
+          get(sp).data.allowReplies == 'everyone'
+          || (get(sp).data.allowReplies == 'followers'
+            && isStoryFollower(get(sp).data.channelId, get(sp).data.ownerId))
+        );
+    }
+
+    function isValidStoryStoragePath(val) {
+      return val is string
+        && val.size() > 0
+        && val.size() <= 1024
+        && !val.matches('.*\\.\\..*')
+        && val.split('/').size() >= 3
+        && val.split('/')[0] == 'stories'
+        && val.split('/')[1] == request.auth.uid;
+    }
+
+    function isValidStoryUploadRateLimit() {
+      let rp = /databases/$(database)/documents/storyRateLimits/$(request.auth.uid);
+      return existsAfter(rp)
+        && getAfter(rp).data.uid == request.auth.uid
+        && getAfter(rp).data.lastUploadAt == request.time
+        && (
+          !exists(rp)
+          || !('lastUploadAt' in get(rp).data)
+          || request.time >= get(rp).data.lastUploadAt + duration.value(2, 's')
+        );
+    }
+
+    function isValidStoryCreate(d, storyId) {
+      return isValidId(storyId)
+        && d.keys().hasAll([
+          'id', 'ownerId', 'channelId', 'authorName', 'authorHandle', 'authorAvatar',
+          'authorVerified', 'mediaType', 'mediaUrl', 'storagePath', 'caption',
+          'textOverlays', 'stickers', 'durationSeconds', 'hasAudio', 'visibility',
+          'allowReplies', 'createdAt', 'expiresAt', 'updatedAt'
+        ])
+        && d.keys().hasOnly([
+          'id', 'ownerId', 'channelId', 'authorName', 'authorHandle', 'authorAvatar',
+          'authorVerified', 'mediaType', 'mediaUrl', 'storagePath', 'thumbnailUrl',
+          'caption', 'textOverlays', 'stickers', 'durationSeconds', 'hasAudio',
+          'visibility', 'allowReplies', 'createdAt', 'expiresAt', 'expiresAtTimestamp',
+          'updatedAt'
+        ])
+        && d.id == storyId
+        && d.ownerId == request.auth.uid
+        && isValidId(d.channelId)
+        && d.authorName is string && d.authorName.size() > 0 && d.authorName.size() <= 100
+        && d.authorHandle is string && d.authorHandle.size() <= 60
+        && d.authorAvatar is string && d.authorAvatar.size() <= 2048
+        && d.authorVerified is bool
+        && d.mediaType in ['image', 'video']
+        && d.mediaUrl is string && d.mediaUrl.size() > 8 && d.mediaUrl.size() <= 4096
+        && d.mediaUrl.matches('^https://.+')
+        && isValidStoryStoragePath(d.storagePath)
+        && (!('thumbnailUrl' in d) || (d.thumbnailUrl is string && d.thumbnailUrl.size() <= 4096 && d.thumbnailUrl.matches('^https://.+')))
+        && d.caption is string && d.caption.size() <= 500
+        && d.textOverlays is list && d.textOverlays.size() <= 15
+        && d.stickers is list && d.stickers.size() <= 20
+        && (d.durationSeconds is int || d.durationSeconds is float)
+        && d.durationSeconds >= 3 && d.durationSeconds <= 60
+        && d.hasAudio is bool
+        && d.visibility in ['public', 'followers', 'close_friends', 'private']
+        && d.allowReplies in ['everyone', 'followers', 'off']
+        && d.createdAt is int
+        && d.createdAt >= request.time.toMillis() - 120000
+        && d.createdAt <= request.time.toMillis() + 120000
+        && d.expiresAt is int
+        && d.expiresAt == d.createdAt + 86400000
+        && (!('expiresAtTimestamp' in d) || d.expiresAtTimestamp is timestamp)
+        && d.updatedAt is int
+        && isValidStoryUploadRateLimit();
+    }
+
+    function isValidStoryOwnerUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isStoryOwnerData(resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.expiresAt == resource.data.expiresAt
+        && request.resource.data.mediaUrl == resource.data.mediaUrl
+        && request.resource.data.storagePath == resource.data.storagePath
+        && changed.hasOnly(['caption', 'visibility', 'allowReplies', 'textOverlays', 'stickers', 'updatedAt'])
+        && (!changed.hasAny(['caption']) || (request.resource.data.caption is string && request.resource.data.caption.size() <= 500))
+        && (!changed.hasAny(['visibility']) || request.resource.data.visibility in ['public', 'followers', 'close_friends', 'private'])
+        && (!changed.hasAny(['allowReplies']) || request.resource.data.allowReplies in ['everyone', 'followers', 'off'])
+        && (!changed.hasAny(['textOverlays']) || (request.resource.data.textOverlays is list && request.resource.data.textOverlays.size() <= 15))
+        && (!changed.hasAny(['stickers']) || (request.resource.data.stickers is list && request.resource.data.stickers.size() <= 20))
+        && (!changed.hasAny(['updatedAt']) || request.resource.data.updatedAt is int);
+    }
+
+    match /storyRateLimits/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll(['uid', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'lastUploadAt', 'lastReactionAt', 'lastReplyAt', 'updatedAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.updatedAt == request.time
+        && (!('lastUploadAt' in request.resource.data) || request.resource.data.lastUploadAt == request.time)
+        && (!('lastReactionAt' in request.resource.data) || request.resource.data.lastReactionAt == request.time)
+        && (!('lastReplyAt' in request.resource.data) || request.resource.data.lastReplyAt == request.time);
+      allow update: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastUploadAt', 'lastReactionAt', 'lastReplyAt', 'updatedAt'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastUploadAt']) || (
+          request.resource.data.lastUploadAt == request.time
+          && (!('lastUploadAt' in resource.data) || request.time >= resource.data.lastUploadAt + duration.value(2, 's'))
+        ))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastReactionAt']) || (
+          request.resource.data.lastReactionAt == request.time
+          && (!('lastReactionAt' in resource.data) || request.time >= resource.data.lastReactionAt + duration.value(300, 'ms'))
+        ))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastReplyAt']) || (
+          request.resource.data.lastReplyAt == request.time
+          && (!('lastReplyAt' in resource.data) || request.time >= resource.data.lastReplyAt + duration.value(800, 'ms'))
+        ));
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    match /storyPrivacy/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if false;
+      allow create, update: if isOwner(uid)
+        && request.resource.data.keys().hasAll([
+          'uid', 'defaultVisibility', 'closeFriendsIds', 'hiddenFromIds', 'allowReplies', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'defaultVisibility', 'closeFriendsIds', 'hiddenFromIds', 'allowReplies', 'updatedAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.defaultVisibility in ['public', 'followers', 'close_friends', 'private']
+        && request.resource.data.allowReplies in ['everyone', 'followers', 'off']
+        && request.resource.data.closeFriendsIds is list
+        && request.resource.data.closeFriendsIds.size() <= 500
+        && (request.resource.data.closeFriendsIds.size() == 0 || (
+          request.resource.data.closeFriendsIds[0] is string && request.resource.data.closeFriendsIds[0].size() <= 128
+        ))
+        && request.resource.data.hiddenFromIds is list
+        && request.resource.data.hiddenFromIds.size() <= 500
+        && (request.resource.data.hiddenFromIds.size() == 0 || (
+          request.resource.data.hiddenFromIds[0] is string && request.resource.data.hiddenFromIds[0].size() <= 128
+        ))
+        && request.resource.data.updatedAt is int;
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    match /storyAuthors/{ownerId} {
+      allow get: if isValidId(ownerId);
+      allow list: if resource.data.latestExpiresAt > request.time.toMillis()
+        || (signedIn() && resource.data.ownerId == request.auth.uid)
+        || isAdmin();
+      allow create, update: if isValidId(ownerId)
+        && isOwner(ownerId)
+        && request.resource.data.keys().hasAll([
+          'ownerId', 'channelId', 'authorName', 'authorHandle', 'authorAvatar',
+          'authorVerified', 'latestStoryAt', 'latestExpiresAt', 'storyCount',
+          'hasPublicStory', 'hasFollowersStory', 'hasCloseFriendsStory', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'ownerId', 'channelId', 'authorName', 'authorHandle', 'authorAvatar',
+          'authorVerified', 'latestStoryAt', 'latestExpiresAt', 'storyCount',
+          'hasPublicStory', 'hasFollowersStory', 'hasCloseFriendsStory', 'updatedAt'
+        ])
+        && request.resource.data.ownerId == ownerId
+        && isValidId(request.resource.data.channelId)
+        && request.resource.data.authorName is string && request.resource.data.authorName.size() <= 100
+        && request.resource.data.authorHandle is string && request.resource.data.authorHandle.size() <= 60
+        && request.resource.data.authorAvatar is string && request.resource.data.authorAvatar.size() <= 2048
+        && request.resource.data.authorVerified is bool
+        && request.resource.data.latestStoryAt is int
+        && request.resource.data.latestExpiresAt is int
+        && request.resource.data.storyCount is int && request.resource.data.storyCount >= 0 && request.resource.data.storyCount <= 100
+        && request.resource.data.hasPublicStory is bool
+        && request.resource.data.hasFollowersStory is bool
+        && request.resource.data.hasCloseFriendsStory is bool
+        && request.resource.data.updatedAt is int;
+      allow delete: if isValidId(ownerId) && (isOwner(ownerId) || isAdmin());
+    }
+
+    match /stories/{storyId} {
+      allow get: if isValidId(storyId) && (
+        resource == null
+        || canReadStoryData(storyId, resource.data)
+      );
+      allow list: if canReadStoryData(storyId, resource.data);
+
+      allow create: if signedIn() && isValidStoryCreate(request.resource.data, storyId);
+      allow update: if isValidId(storyId) && (isValidStoryOwnerUpdate() || isAdmin());
+      allow delete: if isValidId(storyId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+
+      match /allowedViewers/{viewerUid} {
+        allow get: if isValidId(storyId) && isValidId(viewerUid) && (
+          isOwner(viewerUid) || isStoryParentOwner(storyId) || isAdmin()
+        );
+        allow list: if isValidId(storyId) && (isStoryParentOwner(storyId) || isAdmin());
+        allow create, update: if isValidId(storyId) && isValidId(viewerUid)
+          && isStoryParentOwnerNowOrAfter(storyId)
+          && request.resource.data.keys().hasAll(['uid', 'storyId', 'ownerId', 'grantedAt'])
+          && request.resource.data.keys().hasOnly(['uid', 'storyId', 'ownerId', 'grantedAt'])
+          && request.resource.data.uid == viewerUid
+          && request.resource.data.storyId == storyId
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.grantedAt is int;
+        allow delete: if isValidId(storyId) && isValidId(viewerUid) && (isStoryParentOwner(storyId) || isAdmin());
+      }
+
+      match /hiddenViewers/{viewerUid} {
+        allow get: if isValidId(storyId) && isValidId(viewerUid) && (
+          isOwner(viewerUid) || isStoryParentOwner(storyId) || isAdmin()
+        );
+        allow list: if isValidId(storyId) && (isStoryParentOwner(storyId) || isAdmin());
+        allow create, update: if isValidId(storyId) && isValidId(viewerUid)
+          && isStoryParentOwnerNowOrAfter(storyId)
+          && request.resource.data.keys().hasAll(['uid', 'storyId', 'ownerId', 'hiddenAt'])
+          && request.resource.data.keys().hasOnly(['uid', 'storyId', 'ownerId', 'hiddenAt'])
+          && request.resource.data.uid == viewerUid
+          && request.resource.data.storyId == storyId
+          && request.resource.data.ownerId == request.auth.uid
+          && request.resource.data.hiddenAt is int;
+        allow delete: if isValidId(storyId) && isValidId(viewerUid) && (isStoryParentOwner(storyId) || isAdmin());
+      }
+
+      match /views/{viewerUid} {
+        allow get: if isValidId(storyId) && isValidId(viewerUid) && (
+          isOwner(viewerUid) || isStoryParentOwner(storyId) || isAdmin()
+        );
+        allow list: if isValidId(storyId) && (isStoryParentOwner(storyId) || isAdmin());
+        allow create: if isValidId(storyId) && isValidId(viewerUid)
+          && isOwner(viewerUid)
+          && canAccessStoryById(storyId)
+          && request.resource.data.keys().hasAll(['viewerUid', 'storyId', 'viewedAt'])
+          && request.resource.data.keys().hasOnly(['viewerUid', 'storyId', 'viewerName', 'viewerHandle', 'viewerAvatar', 'viewedAt'])
+          && request.resource.data.viewerUid == request.auth.uid
+          && request.resource.data.storyId == storyId
+          && (!('viewerName' in request.resource.data) || (request.resource.data.viewerName is string && request.resource.data.viewerName.size() <= 100))
+          && (!('viewerHandle' in request.resource.data) || (request.resource.data.viewerHandle is string && request.resource.data.viewerHandle.size() <= 60))
+          && (!('viewerAvatar' in request.resource.data) || (request.resource.data.viewerAvatar is string && request.resource.data.viewerAvatar.size() <= 2048))
+          && request.resource.data.viewedAt is int;
+        allow update: if false;
+        allow delete: if isValidId(storyId) && isValidId(viewerUid) && (isStoryParentOwner(storyId) || isAdmin());
+      }
+
+      match /reactions/{reactorUid} {
+        allow get: if isValidId(storyId) && isValidId(reactorUid) && (
+          isOwner(reactorUid) || isStoryParentOwner(storyId) || isAdmin()
+        );
+        allow list: if isValidId(storyId) && (isStoryParentOwner(storyId) || isAdmin());
+        allow create, update: if isValidId(storyId) && isValidId(reactorUid)
+          && isOwner(reactorUid)
+          && canAccessStoryById(storyId)
+          && request.resource.data.keys().hasAll(['reactorUid', 'storyId', 'emoji', 'updatedAt'])
+          && request.resource.data.keys().hasOnly(['reactorUid', 'storyId', 'reactorName', 'reactorHandle', 'reactorAvatar', 'emoji', 'createdAt', 'updatedAt'])
+          && request.resource.data.reactorUid == request.auth.uid
+          && request.resource.data.storyId == storyId
+          && request.resource.data.emoji is string
+          && request.resource.data.emoji.size() > 0
+          && request.resource.data.emoji.size() <= 16
+          && (!('reactorName' in request.resource.data) || (request.resource.data.reactorName is string && request.resource.data.reactorName.size() <= 100))
+          && (!('reactorHandle' in request.resource.data) || (request.resource.data.reactorHandle is string && request.resource.data.reactorHandle.size() <= 60))
+          && (!('reactorAvatar' in request.resource.data) || (request.resource.data.reactorAvatar is string && request.resource.data.reactorAvatar.size() <= 2048))
+          && (!('createdAt' in request.resource.data) || request.resource.data.createdAt is int)
+          && request.resource.data.updatedAt is int;
+        allow delete: if isValidId(storyId) && isValidId(reactorUid) && (
+          isOwner(reactorUid) || isStoryParentOwner(storyId) || isAdmin()
+        );
+      }
+
+      match /replies/{replyId} {
+        allow get: if isValidId(storyId) && isValidId(replyId) && signedIn() && (
+          resource == null
+          || resource.data.senderId == request.auth.uid
+          || isStoryParentOwner(storyId)
+          || isAdmin()
+        );
+        allow list: if isValidId(storyId) && signedIn() && (
+          isStoryParentOwner(storyId)
+          || resource.data.senderId == request.auth.uid
+          || isAdmin()
+        );
+        allow create: if isValidId(storyId) && isValidId(replyId)
+          && canReplyToStoryById(storyId)
+          && request.resource.data.keys().hasAll(['id', 'storyId', 'storyOwnerId', 'senderId', 'text', 'createdAt'])
+          && request.resource.data.keys().hasOnly([
+            'id', 'storyId', 'storyOwnerId', 'senderId', 'senderName', 'senderHandle', 'senderAvatar', 'text', 'createdAt'
+          ])
+          && request.resource.data.id == replyId
+          && request.resource.data.storyId == storyId
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.storyOwnerId == get(/databases/$(database)/documents/stories/$(storyId)).data.ownerId
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500
+          && (!('senderName' in request.resource.data) || (request.resource.data.senderName is string && request.resource.data.senderName.size() <= 100))
+          && (!('senderHandle' in request.resource.data) || (request.resource.data.senderHandle is string && request.resource.data.senderHandle.size() <= 60))
+          && (!('senderAvatar' in request.resource.data) || (request.resource.data.senderAvatar is string && request.resource.data.senderAvatar.size() <= 2048))
+          && request.resource.data.createdAt is int;
+        allow update: if false;
+        allow delete: if isValidId(storyId) && isValidId(replyId) && signedIn() && (
+          resource.data.senderId == request.auth.uid
+          || isStoryParentOwner(storyId)
+          || isAdmin()
+        );
+      }
+    }
+
+    match /storySeen/{uid}/items/{storyId} {
+      allow get, list: if isOwner(uid) || isAdmin();
+      allow create, update: if isOwner(uid) && isValidId(storyId)
+        && request.resource.data.keys().hasAll(['storyId', 'ownerId', 'seenAt'])
+        && request.resource.data.keys().hasOnly(['storyId', 'ownerId', 'seenAt'])
+        && request.resource.data.storyId == storyId
+        && request.resource.data.ownerId is string && request.resource.data.ownerId.size() <= 128
+        && request.resource.data.seenAt is int;
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    match /storyGrants/{viewerUid}/items/{storyId} {
+      allow get, list: if isOwner(viewerUid) || isAdmin();
+      allow create, update: if isValidId(viewerUid) && isValidId(storyId)
+        && isStoryParentOwnerNowOrAfter(storyId)
+        && request.resource.data.keys().hasAll(['storyId', 'ownerId', 'viewerUid', 'expiresAt'])
+        && request.resource.data.keys().hasOnly(['storyId', 'ownerId', 'viewerUid', 'expiresAt'])
+        && request.resource.data.storyId == storyId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.viewerUid == viewerUid
+        && request.resource.data.expiresAt is int;
+      allow delete: if isValidId(viewerUid) && isValidId(storyId)
+        && (isOwner(viewerUid) || isStoryParentOwner(storyId) || isAdmin());
+    }
+
+    // =========================================================================
+    // 19. MUSIC SYSTEM (LICENSED TRACKS, USER UPLOADS, PLAYLISTS, COPYRIGHT)
+    // =========================================================================
+    function isValidMusicStoragePath(val) {
+      return val is string
+        && val.size() > 0
+        && val.size() <= 1024
+        && !val.matches('.*\\.\\..*')
+        && val.split('/').size() == 4
+        && val.split('/')[0] == 'musicUploads'
+        && val.split('/')[1] == request.auth.uid
+        && val.split('/')[2].matches('^[a-zA-Z0-9_-]{1,128}$')
+        && val.split('/')[3].matches('^[a-zA-Z0-9._-]{1,120}$');
+    }
+
+    function isSafeMusicHttpsUrl(val) {
+      return val is string
+        && val.size() > 8
+        && val.size() <= 4096
+        && val.matches('^https://.+')
+        && !val.matches('^https://[^/]*@.*');
+    }
+
+    function isValidMusicUploadRateLimit() {
+      let rp = /databases/$(database)/documents/musicRateLimits/$(request.auth.uid);
+      return existsAfter(rp)
+        && getAfter(rp).data.uid == request.auth.uid
+        && getAfter(rp).data.lastUploadAt == request.time
+        && (
+          !exists(rp)
+          || !('lastUploadAt' in get(rp).data)
+          || request.time >= get(rp).data.lastUploadAt + duration.value(3, 's')
+        );
+    }
+
+    function isValidMusicReportRateLimit() {
+      let rp = /databases/$(database)/documents/musicRateLimits/$(request.auth.uid);
+      return existsAfter(rp)
+        && getAfter(rp).data.uid == request.auth.uid
+        && getAfter(rp).data.lastReportAt == request.time
+        && (
+          !exists(rp)
+          || !('lastReportAt' in get(rp).data)
+          || request.time >= get(rp).data.lastReportAt + duration.value(5, 's')
+        );
+    }
+
+    function isTrackNotExpired(data) {
+      return !('licenseExpiresAt' in data)
+        || data.licenseExpiresAt == null
+        || (data.licenseExpiresAt is int && data.licenseExpiresAt > request.time.toMillis());
+    }
+
+    function isValidMusicUsageAuthorization(data) {
+      return (
+        data.sourceKind == 'user_upload'
+        && exists(/databases/$(database)/documents/userMusicUploads/$(data.trackId))
+        && get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.status == 'active'
+        && get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.rightsConfirmed == true
+        && (
+          get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.ownerId == request.auth.uid
+          || get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.visibility == 'public_reuse'
+        )
+        && (
+          (data.targetType == 'reel' && get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.allowedInReels == true)
+          || (data.targetType == 'video' && get(/databases/$(database)/documents/userMusicUploads/$(data.trackId)).data.allowedInLongVideos == true)
+        )
+      ) || (
+        data.sourceKind == 'licensed'
+        && (
+          (
+            exists(/databases/$(database)/documents/musicTracks/$(data.trackId))
+            && get(/databases/$(database)/documents/musicTracks/$(data.trackId)).data.status == 'active'
+            && get(/databases/$(database)/documents/musicTracks/$(data.trackId)).data.verifiedLicense == true
+            && isTrackNotExpired(get(/databases/$(database)/documents/musicTracks/$(data.trackId)).data)
+            && (
+              (data.targetType == 'reel' && get(/databases/$(database)/documents/musicTracks/$(data.trackId)).data.allowedInReels == true)
+              || (data.targetType == 'video' && get(/databases/$(database)/documents/musicTracks/$(data.trackId)).data.allowedInLongVideos == true)
+            )
+          )
+          || (
+            !exists(/databases/$(database)/documents/musicTracks/$(data.trackId))
+            && 'licenseId' in data
+            && data.licenseId is string
+            && data.licenseId.size() > 0
+            && data.licenseId.size() <= 128
+          )
+        )
+      );
+    }
+
+    match /musicRateLimits/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll(['uid', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'lastUploadAt', 'lastReportAt', 'updatedAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.updatedAt == request.time
+        && (!('lastUploadAt' in request.resource.data) || request.resource.data.lastUploadAt == request.time)
+        && (!('lastReportAt' in request.resource.data) || request.resource.data.lastReportAt == request.time);
+      allow update: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastUploadAt', 'lastReportAt', 'updatedAt'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastUploadAt']) || (
+          request.resource.data.lastUploadAt == request.time
+          && (!('lastUploadAt' in resource.data) || request.time >= resource.data.lastUploadAt + duration.value(3, 's'))
+        ))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastReportAt']) || (
+          request.resource.data.lastReportAt == request.time
+          && (!('lastReportAt' in resource.data) || request.time >= resource.data.lastReportAt + duration.value(5, 's'))
+        ));
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    match /musicCategories/{categoryId} {
+      allow get, list: if isValidId(categoryId);
+      allow create, update, delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /musicLicenses/{licenseId} {
+      allow get: if isValidId(licenseId) && (
+        (resource.data.verifiedByAdmin == true && (!('expiresAt' in resource.data) || resource.data.expiresAt == null || (resource.data.expiresAt is int && resource.data.expiresAt > request.time.toMillis())))
+        || isAdmin()
+      );
+      allow list: if (resource.data.verifiedByAdmin == true && (!('expiresAt' in resource.data) || resource.data.expiresAt == null || (resource.data.expiresAt is int && resource.data.expiresAt > request.time.toMillis())))
+        || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(licenseId);
+    }
+
+    match /musicTracks/{trackId} {
+      // Only active, admin-verified, non-expired licensed tracks are readable publicly
+      allow get: if isValidId(trackId) && (
+        (resource.data.status == 'active' && resource.data.verifiedLicense == true && isTrackNotExpired(resource.data))
+        || isAdmin()
+      );
+      allow list: if (resource.data.status == 'active' && resource.data.verifiedLicense == true && isTrackNotExpired(resource.data))
+        || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(trackId);
+    }
+
+    match /userMusicUploads/{uploadId} {
+      allow get: if isValidId(uploadId) && (
+        resource == null
+        || (signedIn() && resource.data.ownerId == request.auth.uid)
+        || (resource.data.status == 'active' && resource.data.visibility == 'public_reuse' && resource.data.rightsConfirmed == true)
+        || isAdmin()
+      );
+      allow list: if (signedIn() && resource.data.ownerId == request.auth.uid)
+        || (resource.data.status == 'active' && resource.data.visibility == 'public_reuse' && resource.data.rightsConfirmed == true)
+        || isAdmin();
+      allow create: if signedIn()
+        && isValidId(uploadId)
+        && request.resource.data.keys().hasAll([
+          'id', 'ownerId', 'title', 'artist', 'category', 'audioUrl', 'storagePath',
+          'mimeType', 'fileSizeBytes', 'durationSeconds', 'trimStartSec', 'trimEndSec',
+          'rightsConfirmed', 'rightsDeclarationText', 'visibility', 'allowedInReels',
+          'allowedInLongVideos', 'status', 'usageCount', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'artist', 'category', 'audioUrl', 'storagePath',
+          'mimeType', 'fileSizeBytes', 'durationSeconds', 'waveformPeaks', 'trimStartSec',
+          'trimEndSec', 'rightsConfirmed', 'rightsDeclarationText', 'visibility',
+          'allowedInReels', 'allowedInLongVideos', 'status', 'usageCount', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.id == uploadId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 120
+        && request.resource.data.artist is string && request.resource.data.artist.size() > 0 && request.resource.data.artist.size() <= 100
+        && request.resource.data.category in ['hindi', 'english', 'international', 'instrumental', 'custom']
+        && isSafeMusicHttpsUrl(request.resource.data.audioUrl)
+        && isValidMusicStoragePath(request.resource.data.storagePath)
+        && request.resource.data.mimeType is string && request.resource.data.mimeType.matches('^audio/(mpeg|mp3|mp4|x-m4a|m4a|aac|wav|x-wav|ogg|webm)$')
+        && request.resource.data.fileSizeBytes is int && request.resource.data.fileSizeBytes > 0 && request.resource.data.fileSizeBytes <= 26214400
+        && (request.resource.data.durationSeconds is int || request.resource.data.durationSeconds is float)
+        && request.resource.data.durationSeconds > 0 && request.resource.data.durationSeconds <= 600
+        && (request.resource.data.trimStartSec is int || request.resource.data.trimStartSec is float)
+        && (request.resource.data.trimEndSec is int || request.resource.data.trimEndSec is float)
+        && request.resource.data.trimStartSec >= 0
+        && request.resource.data.trimEndSec > request.resource.data.trimStartSec
+        && request.resource.data.trimEndSec <= request.resource.data.durationSeconds + 0.1
+        && (!('waveformPeaks' in request.resource.data) || (request.resource.data.waveformPeaks is list && request.resource.data.waveformPeaks.size() <= 256))
+        && request.resource.data.rightsConfirmed == true
+        && request.resource.data.rightsDeclarationText is string && request.resource.data.rightsDeclarationText.size() >= 20 && request.resource.data.rightsDeclarationText.size() <= 500
+        && request.resource.data.visibility in ['private', 'public_reuse']
+        && request.resource.data.allowedInReels is bool
+        && request.resource.data.allowedInLongVideos is bool
+        && request.resource.data.status == 'active'
+        && request.resource.data.usageCount == 0
+        && request.resource.data.createdAt is int
+        && request.resource.data.updatedAt is int
+        && isValidMusicUploadRateLimit();
+      allow update: if isValidId(uploadId) && (
+        isAdmin()
+        || (
+          signedIn()
+          && resource.data.ownerId == request.auth.uid
+          && resource.data.status == 'active'
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.audioUrl == resource.data.audioUrl
+          && request.resource.data.storagePath == resource.data.storagePath
+          && request.resource.data.rightsConfirmed == resource.data.rightsConfirmed
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.usageCount == resource.data.usageCount
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'title', 'artist', 'category', 'trimStartSec', 'trimEndSec',
+            'visibility', 'allowedInReels', 'allowedInLongVideos', 'updatedAt'
+          ])
+          && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 120
+          && request.resource.data.artist is string && request.resource.data.artist.size() > 0 && request.resource.data.artist.size() <= 100
+          && request.resource.data.category in ['hindi', 'english', 'international', 'instrumental', 'custom']
+          && (request.resource.data.trimStartSec is int || request.resource.data.trimStartSec is float)
+          && (request.resource.data.trimEndSec is int || request.resource.data.trimEndSec is float)
+          && request.resource.data.trimStartSec >= 0
+          && request.resource.data.trimEndSec > request.resource.data.trimStartSec
+          && request.resource.data.trimEndSec <= resource.data.durationSeconds + 0.1
+          && request.resource.data.visibility in ['private', 'public_reuse']
+          && request.resource.data.updatedAt is int
+        )
+      );
+      allow delete: if isValidId(uploadId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+    }
+
+    match /musicFavorites/{favoriteId} {
+      allow get: if isValidId(favoriteId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && isValidId(favoriteId)
+        && request.resource.data.keys().hasAll([
+          'id', 'userId', 'trackId', 'sourceKind', 'title', 'artist', 'durationSeconds', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id', 'userId', 'trackId', 'sourceKind', 'title', 'artist', 'durationSeconds', 'coverUrl', 'createdAt'
+        ])
+        && request.resource.data.id == favoriteId
+        && request.resource.data.userId == request.auth.uid
+        && isValidId(request.resource.data.trackId)
+        && favoriteId == request.auth.uid + '_' + request.resource.data.trackId
+        && request.resource.data.sourceKind in ['licensed', 'user_upload']
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 120
+        && request.resource.data.artist is string && request.resource.data.artist.size() <= 100
+        && (request.resource.data.durationSeconds is int || request.resource.data.durationSeconds is float)
+        && request.resource.data.durationSeconds > 0 && request.resource.data.durationSeconds <= 600
+        && (!('coverUrl' in request.resource.data) || isSafeMusicHttpsUrl(request.resource.data.coverUrl))
+        && request.resource.data.createdAt is int;
+      allow update: if false;
+      allow delete: if isValidId(favoriteId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    match /musicPlaylists/{playlistId} {
+      allow get: if isValidId(playlistId) && (
+        resource == null
+        || resource.data.isPublic == true
+        || (signedIn() && resource.data.ownerId == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if resource.data.isPublic == true
+        || (signedIn() && resource.data.ownerId == request.auth.uid)
+        || isAdmin();
+      allow create, update: if signedIn()
+        && isValidId(playlistId)
+        && request.resource.data.keys().hasAll([
+          'id', 'ownerId', 'title', 'description', 'trackRefs', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'description', 'trackRefs', 'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.id == playlistId
+        && request.resource.data.ownerId == request.auth.uid
+        && (resource == null || (
+          resource.data.ownerId == request.auth.uid
+          && request.resource.data.createdAt == resource.data.createdAt
+        ))
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 80
+        && request.resource.data.description is string && request.resource.data.description.size() <= 300
+        && request.resource.data.trackRefs is list && request.resource.data.trackRefs.size() <= 200
+        && request.resource.data.isPublic is bool
+        && request.resource.data.createdAt is int
+        && request.resource.data.updatedAt is int;
+      allow delete: if isValidId(playlistId) && ((signedIn() && resource.data.ownerId == request.auth.uid) || isAdmin());
+    }
+
+    match /musicUsageRecords/{usageId} {
+      allow get: if isValidId(usageId) && signedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && isValidId(usageId)
+        && request.resource.data.keys().hasAll([
+          'id', 'userId', 'targetType', 'targetId', 'trackId', 'sourceKind',
+          'trackTitle', 'trackArtist', 'trimStartSec', 'trimEndSec',
+          'offsetSec', 'musicVolume', 'originalVolume', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id', 'userId', 'targetType', 'targetId', 'trackId', 'sourceKind',
+          'trackTitle', 'trackArtist', 'licenseId', 'trimStartSec', 'trimEndSec',
+          'offsetSec', 'musicVolume', 'originalVolume', 'createdAt'
+        ])
+        && request.resource.data.id == usageId
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.targetType in ['reel', 'video']
+        && isValidId(request.resource.data.targetId)
+        && isValidId(request.resource.data.trackId)
+        && request.resource.data.sourceKind in ['licensed', 'user_upload']
+        && request.resource.data.trackTitle is string && request.resource.data.trackTitle.size() > 0 && request.resource.data.trackTitle.size() <= 120
+        && request.resource.data.trackArtist is string && request.resource.data.trackArtist.size() <= 100
+        && (!('licenseId' in request.resource.data) || (request.resource.data.licenseId is string && request.resource.data.licenseId.size() <= 128))
+        && (request.resource.data.trimStartSec is int || request.resource.data.trimStartSec is float)
+        && (request.resource.data.trimEndSec is int || request.resource.data.trimEndSec is float)
+        && request.resource.data.trimStartSec >= 0
+        && request.resource.data.trimEndSec > request.resource.data.trimStartSec
+        && request.resource.data.trimEndSec <= 600.1
+        && (request.resource.data.offsetSec is int || request.resource.data.offsetSec is float)
+        && request.resource.data.offsetSec >= 0 && request.resource.data.offsetSec <= 36000
+        && (request.resource.data.musicVolume is int || request.resource.data.musicVolume is float)
+        && request.resource.data.musicVolume >= 0 && request.resource.data.musicVolume <= 1
+        && (request.resource.data.originalVolume is int || request.resource.data.originalVolume is float)
+        && request.resource.data.originalVolume >= 0 && request.resource.data.originalVolume <= 1
+        && isValidMusicUsageAuthorization(request.resource.data)
+        && request.resource.data.createdAt is int;
+      allow update: if false;
+      allow delete: if isValidId(usageId) && ((signedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+    }
+
+    match /copyrightReports/{reportId} {
+      // Reporter can read their own complaints; admins review all takedown requests
+      allow get: if isValidId(reportId) && signedIn() && (resource == null || resource.data.reporterId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (signedIn() && resource.data.reporterId == request.auth.uid);
+      allow create: if signedIn()
+        && isValidId(reportId)
+        && request.resource.data.keys().hasAll([
+          'id', 'reporterId', 'targetType', 'targetId', 'targetTitle', 'reason',
+          'details', 'claimantName', 'ownershipStatementConfirmed', 'status', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id', 'reporterId', 'targetType', 'targetId', 'targetTitle', 'reason',
+          'details', 'claimantName', 'claimantEmail', 'ownershipStatementConfirmed', 'status', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.id == reportId
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.targetType in ['music_track', 'user_music_upload', 'video_usage']
+        && isValidId(request.resource.data.targetId)
+        && request.resource.data.targetTitle is string && request.resource.data.targetTitle.size() <= 140
+        && request.resource.data.reason in ['unauthorized_upload', 'copyright_infringement', 'trademark_issue', 'wrong_attribution', 'other']
+        && request.resource.data.details is string && request.resource.data.details.size() > 0 && request.resource.data.details.size() <= 1000
+        && request.resource.data.claimantName is string && request.resource.data.claimantName.size() > 0 && request.resource.data.claimantName.size() <= 120
+        && (!('claimantEmail' in request.resource.data) || (request.resource.data.claimantEmail is string && request.resource.data.claimantEmail.size() <= 160))
+        && request.resource.data.ownershipStatementConfirmed == true
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt is int
+        && request.resource.data.updatedAt is int
+        && isValidMusicReportRateLimit();
+      allow update, delete: if isAdmin() && isValidId(reportId);
+    }
+
+    // =========================================================================
+    // DEFAULT DENY CATCH-ALL
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

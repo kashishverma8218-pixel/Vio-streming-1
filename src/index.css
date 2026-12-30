@@ -1,0 +1,280 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Official VIO Streaming Brand Palette */
+    --brand-blue: #155EEF;
+    --brand-blue-hover: #0F4ACC;
+    --brand-purple: #713BFF;
+    --brand-cyan: #00CFE8;
+    --brand-navy: #080D1C;
+    --brand-white: #FFFFFF;
+
+    /* Light Mode Semantic Tokens */
+    --bg: #FFFFFF;
+    --surface: #F2F4F8;
+    --surface-elevated: #FFFFFF;
+    --card-hover: #E7EBF2;
+    --thumb-bg: #E5E9F0;
+    --ink: #0B0F1A;
+    --ink-faint: rgba(8, 13, 28, 0.08);
+    --ink-medium: #5A6478;
+    --accent: #155EEF;
+    --accent-hover: #0F4ACC;
+    --accent-ink: #155EEF;
+    --accent-secondary: #713BFF;
+    --accent-cyan: #00CFE8;
+    --link: #155EEF;
+    --border-subtle: rgba(8, 13, 28, 0.07);
+    --border-strong: rgba(8, 13, 28, 0.14);
+    --shadow-card: 0 1px 2px rgba(8, 13, 28, 0.04);
+    --shadow-elevated: 0 8px 28px rgba(8, 13, 28, 0.12), 0 1px 4px rgba(8, 13, 28, 0.06);
+    --brand-gradient: linear-gradient(135deg, #155EEF 0%, #713BFF 58%, #00CFE8 100%);
+    --brand-gradient-vivid: linear-gradient(135deg, #155EEF 0%, #713BFF 100%);
+    --brand-glow: rgba(21, 94, 239, 0.16);
+    --glass-bg: rgba(255, 255, 255, 0.94);
+  }
+
+  .dark {
+    /* Dark Mode Semantic Tokens (Official Dark Navy Canvas #080D1C) */
+    --bg: #080D1C;
+    --surface: #11182B;
+    --surface-elevated: #161F36;
+    --card-hover: #1D2844;
+    --thumb-bg: #101728;
+    --ink: #F5F7FC;
+    --ink-faint: rgba(255, 255, 255, 0.09);
+    --ink-medium: #96A2BD;
+    --accent: #155EEF;
+    --accent-hover: #2C71FF;
+    --accent-ink: #00CFE8;
+    --accent-secondary: #713BFF;
+    --accent-cyan: #00CFE8;
+    --link: #00CFE8;
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28);
+    --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.3);
+    --brand-gradient: linear-gradient(135deg, #155EEF 0%, #713BFF 58%, #00CFE8 100%);
+    --brand-gradient-vivid: linear-gradient(135deg, #155EEF 0%, #713BFF 100%);
+    --brand-glow: rgba(0, 207, 232, 0.18);
+    --glass-bg: rgba(8, 13, 28, 0.92);
+  }
+
+  html, body {
+    overflow-x: clip;
+    max-width: 100%;
+    touch-action: manipulation;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: contain;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: var(--bg);
+    color: var(--ink);
+    transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+                color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .pt-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .dark body {
+    letter-spacing: 0.005em;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--brand-cyan);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Official VIO Brand Utility Classes */
+.vio-gradient {
+  background: var(--brand-gradient);
+}
+
+.vio-gradient-vivid {
+  background: var(--brand-gradient-vivid);
+}
+
+.vio-gradient-text {
+  background: var(--brand-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.vio-glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+}
+
+.vio-surface-card {
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.vio-surface-elevated {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-elevated);
+}
+
+.vio-press {
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+              background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 150ms ease;
+}
+
+.vio-press:active {
+  transform: scale(0.97);
+}
+
+@keyframes progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  50% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes vioHeartPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.4);
+  }
+  25% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.25);
+  }
+  65% {
+    opacity: 1;
+    transform: translate(-50%, -62%) scale(1.0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -82%) scale(0.9);
+  }
+}
+
+.vio-heart-pop {
+  animation: vioHeartPop 680ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Custom sleek slider styling */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]:focus {
+  outline: none;
+}
+
+/* WebKit sliders */
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, #155EEF 0%, #713BFF 60%, #00CFE8 100%);
+  cursor: pointer;
+  box-shadow: 0 0 10px rgba(21, 94, 239, 0.5);
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.15s ease;
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  transform: scale(1.22);
+  box-shadow: 0 0 14px rgba(0, 207, 232, 0.65);
+}
+
+/* Firefox sliders */
+input[type="range"]::-moz-range-thumb {
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: linear-gradient(135deg, #155EEF 0%, #713BFF 60%, #00CFE8 100%);
+  border: none;
+  cursor: pointer;
+  box-shadow: 0 0 10px rgba(21, 94, 239, 0.5);
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.15s ease;
+}
+
+input[type="range"]:hover::-moz-range-thumb {
+  transform: scale(1.22);
+  box-shadow: 0 0 14px rgba(0, 207, 232, 0.65);
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 59, 255, 0.22);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(21, 94, 239, 0.45);
+}
+
+.no-scrollbar::-webkit-scrollbar,
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar,
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
