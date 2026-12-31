@@ -97,8 +97,9 @@ export function formatFirebaseAuthError(err: unknown): Error & { code?: string }
       break;
     case 'auth/unauthorized-domain': {
       const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      const projectId = auth.app.options.projectId || '';
       message = host
-        ? `Google Sign-In is blocked because "${host}" is not in Firebase Authorized Domains. Add it in Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password below.`
+        ? `Google Sign-In is blocked because "${host}" is not in Firebase Authorized Domains${projectId ? ` for project "${projectId}"` : ''}. Add the exact domain "${host}" (without https:// or /) in Firebase Console → ${projectId ? `Project "${projectId}" → ` : ''}Authentication → Settings → Authorized domains, wait 1–2 minutes, and refresh — or sign in with Email & Password below.`
         : 'This domain is not authorized for Firebase Authentication in this project. Add it in Firebase Console → Authentication → Settings → Authorized domains.';
       break;
     }
