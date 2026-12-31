@@ -41,7 +41,7 @@
    ```
 
 4. **App Icon (512×512 PNG):**
-   - Existing asset verified at `android/play-store-assets/icon-512.png` and launcher mipmaps in `android/app/src/main/res/mipmap-*`.
+   - Verified exact **512×512** square PNG at `android/play-store-assets/icon-512.png` and square launcher mipmaps across `mipmap-mdpi` through `mipmap-xxxhdpi`.
 
 5. **Feature Graphic (1024×500 PNG):**
    - Existing asset verified at `android/play-store-assets/feature-graphic-1024x500.png`.
@@ -97,6 +97,8 @@
     - `android.permission.INTERNET`: Required for video streaming, Firebase Auth, Firestore sync, and uploads.
     - `android.permission.ACCESS_NETWORK_STATE`: Required to detect offline/online transitions for Firestore and player buffering.
     - `com.google.android.gms.permission.AD_ID`: Required for Google AdMob advertising on Android 13+ (must be declared in Play Console Advertising ID declaration).
+    - `android.permission.CAMERA`: Requested only at runtime when the user records Reels/Stories or places a video call.
+    - `android.permission.RECORD_AUDIO` & `android.permission.MODIFY_AUDIO_SETTINGS`: Requested only at runtime for audio/video calls, voice notes, and creator video/audio recording.
     - **Media Picker Privacy:** Uses Android system document/photo picker via WebView `<input type="file">`; broad `READ_MEDIA_VIDEO` / `READ_EXTERNAL_STORAGE` permissions are intentionally NOT declared, avoiding Play Console media permission audits.
 
 15. **User-Generated Content (UGC) Policy Compliance:**

@@ -16,6 +16,14 @@
 | Upload Size Limit Bypass in Resumable Chunk Proxy | `server.ts` | 509–568 | `PUT /api/uploads/chunk` validated `end < total` in `Content-Range` without verifying `end < session.fileSizeBytes` or `total === session.fileSizeBytes`, allowing uploads larger than declared at session creation. | High | Fixed | Enforced `end < session.fileSizeBytes`, `(total === null || total === session.fileSizeBytes)`, probe total matching, and `session.contentType` in `PUT /api/uploads/chunk`. |
 | Unbounded User & Creator Metadata Schemas | `firestore.rules` | 246–295, 425–570 | `/users/{uid}` lacked field allowlists/type bounds, and `isValidVideoCreatorUpdate`/`isValidReelCreatorUpdate` omitted type/range checks on newly editable fields (`filterStyle`, `cropAspect`, `trimStart`, `trimEnd`, `commentsControl`). | Medium | Fixed (Local Rules) | Added `isValidUserDocFields` + `isValidPayoutProfileMap` on `/users/{uid}` and full type/enum/range validation on creator update fields in `firestore.rules`. |
 | Stale Capacitor Android Bundle | `android/app/src/main/assets/public/` | — | Pre-cleanup Web assets in `android/app/src/main/assets/public/` were out of sync with the cleaned `dist/` build and still contained old external stock image references. | Medium | Fixed | Rebuilt `dist/` via `npm run build` and synced to Android via `npx cap copy android`; verified `grep` across `dist/` and `android/app/src/main/assets/public/` returned zero stock/demo URLs. |
+| Broken CI Quality & Security Workflow | `.github/workflows/ci-quality-security.yml` | 30–38 | Malformed pasted Google Cloud auth lines broke GitHub Actions YAML parsing, disabling automated lint, test, build, and audit checks. | Medium | Fixed | Restored valid YAML indentation and the `npm run test:all` step. |
+| Android Release APK Test & AdMob Gate | `.github/workflows/android-release-apk.yml` | 122, 190 | Release APK workflow ran only `npm test` (skipping DM/calling/story/music/duration suites) and silenced the AdMob App ID manifest check with `|| true`. | Medium | Fixed | Switched to `npm run test:all` and removed `|| true` so the resolved AdMob App ID is strictly verified. |
+| WebView Media Capture Origin Guard | `android/app/src/main/java/com/viostreaming/app/MainActivity.java` | 97–110 | `handleWebRtcPermissionRequest` checked Android runtime permissions without checking the requesting WebView origin. | Medium | Fixed | Added `isTrustedWebRtcOrigin` allowing camera/microphone grants only for `https://localhost` and `capacitor://localhost`. |
+| Missing App Check Header on TURN Endpoint | `src/services/callService.ts` | 64–73 | `fetchIceServers()` omitted `X-Firebase-AppCheck` when calling `GET /api/rtc/ice-servers`, which would fail under `APP_CHECK_ENFORCEMENT=strict` and fall back to STUN-only. | Medium | Fixed | Attached `getOptionalAppCheckToken()` when available on `/api/rtc/ice-servers`. |
+| Relative Music API URLs on Native Android | `src/services/musicService.ts` | 72, 141 | `fetch('/api/music/health')` and `fetch('/api/music/catalog?...')` used bare relative URLs, which resolve to `https://localhost` inside Capacitor instead of `VITE_API_BASE_URL`. | Medium | Fixed | Wrapped both fetches with `resolveApiUrl(...)`. |
+| Non-Square Play Store & Launcher Icons | `android/play-store-assets/icon-512.png`, `android/app/src/main/res/mipmap-*/*.png` | — | `icon-512.png` was `512×477` (rejected by Play Console) and all launcher mipmaps were non-square. | High (Play Release) | Fixed | Centered and padded all icon assets onto exact square 8-bit PNG canvases (`512×512`, `48`–`192`, foregrounds `108`–`432`) matching corner fill `#F1F5F6`. |
+| Privacy Policy Anchor & Feature Disclosure | `public/privacy-policy.html`, `docs/PLAY_STORE_RELEASE_KIT.md` | 77, 87 | Missing `#account-deletion` anchor, missing Stories/Music upload disclosures, and missing `CAMERA`/`RECORD_AUDIO`/`MODIFY_AUDIO_SETTINGS` permission justifications in the release kit. | Low | Fixed | Added `id="account-deletion"`, added Stories & Music disclosures, and documented all declared runtime permissions in `docs/PLAY_STORE_RELEASE_KIT.md`. |
+
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
@@ -160,3 +168,53 @@ Implemented `isOwnedMediaObjectPath` in `server/playbackService.ts` and enforced
 
 #### Conclusion
 **Fix Verified** — Chunk uploads through the server proxy cannot exceed the MIME type or byte size authorized at session initialization.
+
+---
+
+### 6. Untrusted WebView Origin Camera/Mic Permission Request (`MainActivity.java`)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | WebView Permission Origin Bypass |
+| Impact | Medium |
+| Affected File | `android/app/src/main/java/com/viostreaming/app/MainActivity.java:97–110` |
+| Test Scenario | An embedded third-party iframe inside WebView triggers `navigator.mediaDevices.getUserMedia({ video: true, audio: true })` from `https://untrusted.example`. |
+
+#### How It Was Fixed
+Added `isTrustedWebRtcOrigin(Uri origin)` requiring scheme `https` or `capacitor` and host `localhost` before processing `RESOURCE_AUDIO_CAPTURE` or `RESOURCE_VIDEO_CAPTURE` requests.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `onPermissionRequest` dispatches to `handleWebRtcPermissionRequest(request)`. | Enters handler |
+| 2 | `isTrustedWebRtcOrigin(request.getOrigin())` returns `false` for `https://untrusted.example`. | Origin rejected |
+| 3 | Calls `request.deny()` immediately without prompting Android runtime permissions. | **Handled Safely** |
+
+#### Conclusion
+**Fix Verified in Source** — Camera and microphone capture inside Android WebView is restricted strictly to local Capacitor app origins.
+
+---
+
+### 7. App Check Strict Mode Breaking TURN Credentials & Native Android Music API Routing
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Strict Auth/App Check Interoperability & Native API Routing |
+| Impact | Medium |
+| Affected File | `src/services/callService.ts:64–73`, `src/services/musicService.ts:72,141` |
+| Test Scenario | (A) Call placed with `APP_CHECK_ENFORCEMENT=strict` calls `GET /api/rtc/ice-servers`. (B) Android release app fetches `/api/music/health` and `/api/music/catalog`. |
+
+#### How It Was Fixed
+`fetchIceServers()` now attaches `X-Firebase-AppCheck` via `getOptionalAppCheckToken()` when available, and `musicService.ts` routes both `/api/music/*` requests through `resolveApiUrl(...)`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `fetchIceServers()` requests both Firebase ID token and optional App Check token and sends both headers to `resolveApiUrl('/api/rtc/ice-servers')`. | Passes strict App Check when client token is available |
+| 2 | `musicService.ts` resolves `/api/music/health` and `/api/music/catalog` against `VITE_API_BASE_URL` on native Capacitor. | **Handled Safely** (verified via `tsc --noEmit`, `npm run test:all`, `npm run build`, and `npx cap copy android`) |
+
+#### Conclusion
+**Fix Verified** — WebRTC TURN credential requests include App Check tokens and Music API calls target the configured HTTPS backend on Android.
+

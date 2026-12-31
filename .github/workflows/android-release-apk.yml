@@ -118,8 +118,8 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Run unit & security verification tests
-        run: npm test
+      - name: Run full unit, architecture & security tests
+        run: npm run test:all
 
       - name: Build production web bundle
         env:
@@ -187,7 +187,8 @@ jobs:
           MANIFEST_XML="$("$BUILD_TOOLS_DIR/aapt2" dump xmltree "$APK_PATH" --file AndroidManifest.xml)"
           echo "$MANIFEST_XML" | grep -q "com.google.android.gms.ads.APPLICATION_ID"
           echo "$MANIFEST_XML" | grep -q "com.google.android.gms.permission.AD_ID"
-          echo "$MANIFEST_XML" | grep -q "ca-app-pub-7864026646346343~1411946052" || true
+          EXPECTED_ADMOB_APP_ID="${ADMOB_APP_ID:-ca-app-pub-7864026646346343~1411946052}"
+          echo "$MANIFEST_XML" | grep -q "$EXPECTED_ADMOB_APP_ID"
           echo "Verified APK path: $APK_PATH"
           ls -lh "$APK_PATH"
           sha256sum "$APK_PATH"

@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, db, storage } from '../firebase';
+import { resolveApiUrl } from '../config/apiConfig';
 import {
   CopyrightReport,
   CopyrightReportReason,
@@ -70,7 +71,7 @@ function generateId(prefix: string): string {
 
 export async function fetchMusicProviderStatus(): Promise<MusicProviderStatus> {
   try {
-    const res = await fetch('/api/music/health', { cache: 'no-store' });
+    const res = await fetch(resolveApiUrl('/api/music/health'), { cache: 'no-store' });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -140,7 +141,7 @@ export async function fetchLicensedMusicTracks(options?: {
     if (options?.language && options.language !== 'all') params.set('language', options.language);
     if (options?.trendingOnly) params.set('trending', 'true');
     params.set('limit', '30');
-    const res = await fetch(`/api/music/catalog?${params.toString()}`, { cache: 'no-store' });
+    const res = await fetch(resolveApiUrl(`/api/music/catalog?${params.toString()}`), { cache: 'no-store' });
     if (res.ok) {
       const body = await res.json();
       providerConfigured = Boolean(body?.configured);

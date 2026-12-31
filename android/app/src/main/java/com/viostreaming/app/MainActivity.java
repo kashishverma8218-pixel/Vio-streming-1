@@ -94,8 +94,19 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private boolean isTrustedWebRtcOrigin(Uri origin) {
+        if (origin == null) return false;
+        String scheme = origin.getScheme() != null ? origin.getScheme().toLowerCase() : "";
+        String host = origin.getHost() != null ? origin.getHost().toLowerCase() : "";
+        return ("https".equals(scheme) || "capacitor".equals(scheme)) && "localhost".equals(host);
+    }
+
     private void handleWebRtcPermissionRequest(PermissionRequest request) {
         if (request == null) return;
+        if (!isTrustedWebRtcOrigin(request.getOrigin())) {
+            request.deny();
+            return;
+        }
         String[] resources = request.getResources();
         if (resources == null || resources.length == 0) {
             request.deny();

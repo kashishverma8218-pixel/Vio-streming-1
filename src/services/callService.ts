@@ -10,7 +10,7 @@ import {
   where,
   Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth, db, getOptionalAppCheckToken } from '../firebase';
 import { resolveApiUrl } from '../config/apiConfig';
 import {
   CALL_COLLECTIONS,
@@ -62,11 +62,16 @@ export async function fetchIceServers(): Promise<IceServerConfigResponse> {
     ttlSeconds: 3600,
   };
   try {
-    const token = await auth.currentUser?.getIdToken();
+    const [token, appCheckToken] = await Promise.all([
+      auth.currentUser?.getIdToken(),
+      getOptionalAppCheckToken(),
+    ]);
     if (!token) return fallback;
-    const res = await fetch(resolveApiUrl('/api/rtc/ice-servers'), {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (appCheckToken) {
+      headers['X-Firebase-AppCheck'] = appCheckToken;
+    }
+    const res = await fetch(resolveApiUrl('/api/rtc/ice-servers'), { headers });
     if (!res.ok) return fallback;
     const data = (await res.json()) as Partial<IceServerConfigResponse>;
     if (!Array.isArray(data.iceServers) || data.iceServers.length === 0) return fallback;
