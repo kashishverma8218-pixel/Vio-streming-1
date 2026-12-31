@@ -77,7 +77,7 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
                 <span className="text-[10px] opacity-70">{tab.count}</span>
               )}
               {isActive && (
-                <span className="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-gradient-to-r from-[#155EEF] via-[#713BFF] to-[#00CFE8]" />
+                <span className="absolute bottom-0 left-4 right-4 h-[2px] rounded-full bg-[#155EEF] dark:bg-[#00CFE8]" />
               )}
             </button>
           );
@@ -97,13 +97,13 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-3 gap-1">
             {photos.map((msg) => (
               <button
                 key={msg.id}
                 type="button"
                 onClick={() => msg.mediaUrl && onOpenImage(msg.mediaUrl)}
-                className="group relative aspect-square overflow-hidden rounded-xl bg-[var(--thumb-bg)] cursor-pointer"
+                className="group relative aspect-square overflow-hidden rounded-lg bg-[var(--thumb-bg)] cursor-pointer"
               >
                 <img
                   src={msg.mediaUrl}
@@ -129,7 +129,7 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-3 gap-1">
             {videosAndShares.map((msg) => {
               if (msg.type === 'video' && msg.mediaUrl) {
                 return (
@@ -138,7 +138,7 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
                     href={msg.mediaUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="group relative aspect-square overflow-hidden rounded-xl bg-[#080D1C] flex items-center justify-center"
+                    className="group relative aspect-square overflow-hidden rounded-lg bg-[#080D1C] flex items-center justify-center"
                   >
                     <video
                       src={msg.mediaUrl}
@@ -164,7 +164,7 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
                   onClick={() =>
                     shared.kind === 'reel' ? onPlayReel(shared.id) : onPlayVideo(shared.id)
                   }
-                  className="group relative aspect-square overflow-hidden rounded-xl bg-[#080D1C] cursor-pointer text-left"
+                  className="group relative aspect-square overflow-hidden rounded-lg bg-[#080D1C] cursor-pointer text-left"
                 >
                   {shared.poster && (
                     <img
@@ -174,7 +174,7 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
                       className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                     />
                   )}
-                  <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent" />
+                  <span className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
                   <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white">
                     {shared.kind === 'reel' ? (
                       <Sparkles className="h-3 w-3" />
@@ -204,27 +204,27 @@ export const DmSharedMediaPanel: React.FC<DmSharedMediaPanelProps> = ({
             </p>
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="divide-y divide-[var(--border-subtle)]/70">
             {links.map((item) => (
               <a
                 key={item.id}
                 href={item.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-start gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-3 hover:bg-[var(--card-hover)] transition-colors"
+                className="flex items-start gap-3 py-3 px-1 hover:bg-[var(--card-hover)]/50 rounded-lg transition-colors"
               >
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#155EEF]/15 to-[#713BFF]/15 text-[#155EEF] dark:text-[#00CFE8]">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--surface)] text-[var(--ink-medium)]">
                   <Link2 className="h-4 w-4" />
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)] truncate">
+                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)] truncate">
                     <span className="truncate">{item.host}</span>
                     <ExternalLink className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" />
                   </div>
-                  <div className="text-[11px] text-[#155EEF] dark:text-[#00CFE8] truncate">
+                  <div className="text-xs text-[#155EEF] dark:text-[#00CFE8] truncate">
                     {item.url}
                   </div>
-                  <div className="text-[10px] text-[var(--ink-medium)] mt-0.5">
+                  <div className="text-[11px] text-[var(--ink-medium)] mt-0.5">
                     {new Date(item.createdAt).toLocaleDateString([], {
                       month: 'short',
                       day: 'numeric',

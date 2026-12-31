@@ -4,6 +4,8 @@ import { DmMessage } from '../../types/messages';
 export type DmChatThemeId =
   | 'vio_classic'
   | 'electric_cyan'
+  | 'sage_calm'
+  | 'rose_quartz'
   | 'royal_aurora'
   | 'midnight_navy'
   | 'sunset_pulse';
@@ -16,53 +18,87 @@ export interface DmChatTheme {
   swatchStyle: string;
   accentHex: string;
   headerTintClass: string;
+  threadBgClass: string;
+  incomingBubbleClass: string;
 }
 
 export const DM_CHAT_THEMES: readonly DmChatTheme[] = [
   {
     id: 'vio_classic',
     name: 'VIO Classic',
-    description: 'Royal Blue to Electric Purple',
-    gradientClass: 'bg-gradient-to-br from-[#155EEF] to-[#713BFF] text-white',
-    swatchStyle: 'linear-gradient(135deg, #155EEF 0%, #713BFF 100%)',
-    accentHex: '#713BFF',
-    headerTintClass: 'from-[#155EEF]/10 to-[#713BFF]/10',
+    description: 'Clean Royal Blue',
+    gradientClass: 'bg-[#155EEF] text-white',
+    swatchStyle: 'linear-gradient(135deg, #155EEF 0%, #3B7BFF 100%)',
+    accentHex: '#155EEF',
+    headerTintClass: '',
+    threadBgClass: 'bg-[var(--bg)]',
+    incomingBubbleClass: 'bg-[var(--surface)] text-[var(--ink)] border border-[var(--border-subtle)]/70',
   },
   {
     id: 'electric_cyan',
-    name: 'Electric Cyan',
-    description: 'Royal Blue to Cyan Glow',
-    gradientClass: 'bg-gradient-to-br from-[#155EEF] to-[#00CFE8] text-white',
-    swatchStyle: 'linear-gradient(135deg, #155EEF 0%, #00CFE8 100%)',
-    accentHex: '#00CFE8',
-    headerTintClass: 'from-[#155EEF]/10 to-[#00CFE8]/12',
+    name: 'Ocean',
+    description: 'Calm Blue & Teal',
+    gradientClass: 'bg-[#0E7490] text-white',
+    swatchStyle: 'linear-gradient(135deg, #155EEF 0%, #00B8D4 100%)',
+    accentHex: '#0E7490',
+    headerTintClass: '',
+    threadBgClass: 'bg-cyan-50/45 dark:bg-[#08151B]',
+    incomingBubbleClass: 'bg-white dark:bg-[#10222A] text-[var(--ink)] border border-cyan-500/15',
+  },
+  {
+    id: 'sage_calm',
+    name: 'Sage',
+    description: 'Soft Forest Green',
+    gradientClass: 'bg-[#2F6F5E] text-white',
+    swatchStyle: 'linear-gradient(135deg, #2F6F5E 0%, #569B86 100%)',
+    accentHex: '#2F6F5E',
+    headerTintClass: '',
+    threadBgClass: 'bg-emerald-50/40 dark:bg-[#0A1512]',
+    incomingBubbleClass: 'bg-white dark:bg-[#12221D] text-[var(--ink)] border border-emerald-600/15',
+  },
+  {
+    id: 'rose_quartz',
+    name: 'Rose',
+    description: 'Muted Warm Berry',
+    gradientClass: 'bg-[#BE3B69] text-white',
+    swatchStyle: 'linear-gradient(135deg, #BE3B69 0%, #E07A9A 100%)',
+    accentHex: '#BE3B69',
+    headerTintClass: '',
+    threadBgClass: 'bg-rose-50/45 dark:bg-[#180E13]',
+    incomingBubbleClass: 'bg-white dark:bg-[#24151C] text-[var(--ink)] border border-rose-500/15',
   },
   {
     id: 'royal_aurora',
-    name: 'Royal Aurora',
-    description: 'Electric Purple to Cyan',
-    gradientClass: 'bg-gradient-to-br from-[#713BFF] to-[#00CFE8] text-white',
-    swatchStyle: 'linear-gradient(135deg, #713BFF 0%, #00CFE8 100%)',
-    accentHex: '#713BFF',
-    headerTintClass: 'from-[#713BFF]/10 to-[#00CFE8]/12',
+    name: 'Violet',
+    description: 'VIO Purple & Indigo',
+    gradientClass: 'bg-[#6333E5] text-white',
+    swatchStyle: 'linear-gradient(135deg, #5238D9 0%, #7B52FF 100%)',
+    accentHex: '#6333E5',
+    headerTintClass: '',
+    threadBgClass: 'bg-violet-50/45 dark:bg-[#100D1D]',
+    incomingBubbleClass: 'bg-white dark:bg-[#19152B] text-[var(--ink)] border border-violet-500/15',
   },
   {
     id: 'midnight_navy',
-    name: 'Midnight Navy',
-    description: 'Deep VIO Navy to Royal Blue',
-    gradientClass: 'bg-gradient-to-br from-[#080D1C] to-[#155EEF] text-white',
-    swatchStyle: 'linear-gradient(135deg, #080D1C 0%, #155EEF 100%)',
-    accentHex: '#155EEF',
-    headerTintClass: 'from-[#080D1C]/12 to-[#155EEF]/10',
+    name: 'Slate',
+    description: 'Deep Minimal Navy',
+    gradientClass: 'bg-[#1E293B] text-white',
+    swatchStyle: 'linear-gradient(135deg, #0F172A 0%, #334155 100%)',
+    accentHex: '#334155',
+    headerTintClass: '',
+    threadBgClass: 'bg-slate-50/70 dark:bg-[#080D1C]',
+    incomingBubbleClass: 'bg-white dark:bg-[#131A2D] text-[var(--ink)] border border-slate-500/15',
   },
   {
     id: 'sunset_pulse',
-    name: 'Sunset Pulse',
-    description: 'Electric Purple to Neon Rose',
-    gradientClass: 'bg-gradient-to-br from-[#713BFF] to-[#EC4899] text-white',
-    swatchStyle: 'linear-gradient(135deg, #713BFF 0%, #EC4899 100%)',
-    accentHex: '#EC4899',
-    headerTintClass: 'from-[#713BFF]/10 to-[#EC4899]/10',
+    name: 'Terracotta',
+    description: 'Warm Amber & Coral',
+    gradientClass: 'bg-[#C2410C] text-white',
+    swatchStyle: 'linear-gradient(135deg, #C2410C 0%, #EA580C 100%)',
+    accentHex: '#C2410C',
+    headerTintClass: '',
+    threadBgClass: 'bg-orange-50/45 dark:bg-[#170F0B]',
+    incomingBubbleClass: 'bg-white dark:bg-[#231711] text-[var(--ink)] border border-orange-500/15',
   },
 ] as const;
 
@@ -86,6 +122,16 @@ export const DM_STICKER_LIST: readonly string[] = [
 ];
 
 export type DisappearingMode = 'off' | '24h' | '7d';
+export type DmInboxFilter = 'all' | 'unread' | 'unanswered';
+
+export interface LocalDmNote {
+  text: string;
+  updatedAt: number;
+}
+
+export const DM_LOCAL_NOTE_MAX_LENGTH = 60;
+export const DM_LOCAL_NOTE_TTL_MS = 24 * 60 * 60 * 1000;
+const DM_DRAFT_MAX_LENGTH = 2000;
 
 export interface DmSharedLink {
   id: string;
@@ -113,6 +159,8 @@ export interface CallCardDisplay {
 const THEME_STORAGE_PREFIX = 'vio_dm_theme_';
 const DISAPPEARING_STORAGE_PREFIX = 'vio_dm_disappear_';
 const RESTRICTED_STORAGE_PREFIX = 'vio_dm_restricted_';
+const DRAFTS_STORAGE_PREFIX = 'vio_dm_drafts_';
+const LOCAL_NOTE_STORAGE_PREFIX = 'vio_dm_local_note_';
 
 export function getDmChatTheme(themeId?: string | null): DmChatTheme {
   return DM_CHAT_THEMES.find((t) => t.id === themeId) || DM_CHAT_THEMES[0];
@@ -174,6 +222,126 @@ export function saveRestrictedUserIds(ownerUid: string, ids: Set<string>): void 
   } catch {
     // storage unavailable
   }
+}
+
+export function loadAllDmDrafts(ownerUid: string): Record<string, string> {
+  if (!ownerUid) return {};
+  try {
+    const raw = localStorage.getItem(`${DRAFTS_STORAGE_PREFIX}${ownerUid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const cleaned: Record<string, string> = {};
+      for (const [convId, value] of Object.entries(parsed)) {
+        if (typeof value === 'string' && value.trim().length > 0) {
+          cleaned[convId] = value.slice(0, DM_DRAFT_MAX_LENGTH);
+        }
+      }
+      return cleaned;
+    }
+  } catch {
+    // ignore malformed storage value
+  }
+  return {};
+}
+
+export function loadDmDraft(ownerUid: string, conversationId: string): string {
+  if (!ownerUid || !conversationId) return '';
+  return loadAllDmDrafts(ownerUid)[conversationId] || '';
+}
+
+export function saveDmDraft(ownerUid: string, conversationId: string, text: string): Record<string, string> {
+  if (!ownerUid || !conversationId) return {};
+  const next = loadAllDmDrafts(ownerUid);
+  const capped = text.slice(0, DM_DRAFT_MAX_LENGTH);
+  if (capped.trim().length === 0) {
+    delete next[conversationId];
+  } else {
+    next[conversationId] = capped;
+  }
+  try {
+    if (Object.keys(next).length === 0) {
+      localStorage.removeItem(`${DRAFTS_STORAGE_PREFIX}${ownerUid}`);
+    } else {
+      localStorage.setItem(`${DRAFTS_STORAGE_PREFIX}${ownerUid}`, JSON.stringify(next));
+    }
+  } catch {
+    // storage unavailable
+  }
+  return next;
+}
+
+export function clearDmDraft(ownerUid: string, conversationId: string): Record<string, string> {
+  return saveDmDraft(ownerUid, conversationId, '');
+}
+
+export function loadLocalDmNote(ownerUid: string, now = Date.now()): LocalDmNote | null {
+  if (!ownerUid) return null;
+  try {
+    const raw = localStorage.getItem(`${LOCAL_NOTE_STORAGE_PREFIX}${ownerUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalDmNote>;
+    if (
+      typeof parsed?.text !== 'string' ||
+      typeof parsed?.updatedAt !== 'number' ||
+      !Number.isFinite(parsed.updatedAt)
+    ) {
+      return null;
+    }
+    const clean = parsed.text.trim().slice(0, DM_LOCAL_NOTE_MAX_LENGTH);
+    if (!clean || now - parsed.updatedAt > DM_LOCAL_NOTE_TTL_MS) {
+      localStorage.removeItem(`${LOCAL_NOTE_STORAGE_PREFIX}${ownerUid}`);
+      return null;
+    }
+    return { text: clean, updatedAt: parsed.updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalDmNote(
+  ownerUid: string,
+  text: string,
+  now = Date.now()
+): LocalDmNote | null {
+  if (!ownerUid) return null;
+  const clean = text.replace(/\s+/g, ' ').trim().slice(0, DM_LOCAL_NOTE_MAX_LENGTH);
+  try {
+    if (!clean) {
+      localStorage.removeItem(`${LOCAL_NOTE_STORAGE_PREFIX}${ownerUid}`);
+      return null;
+    }
+    const note: LocalDmNote = { text: clean, updatedAt: now };
+    localStorage.setItem(`${LOCAL_NOTE_STORAGE_PREFIX}${ownerUid}`, JSON.stringify(note));
+    return note;
+  } catch {
+    return clean ? { text: clean, updatedAt: now } : null;
+  }
+}
+
+export function matchesDmInboxFilter(
+  conv: {
+    unreadCounts?: Record<string, number>;
+    lastMessageSenderId?: string;
+    lastMessageAt?: number;
+  },
+  currentUserId: string,
+  filter: DmInboxFilter
+): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'unread') {
+    return (conv.unreadCounts?.[currentUserId] || 0) > 0;
+  }
+  return Boolean(
+    conv.lastMessageAt &&
+      conv.lastMessageSenderId &&
+      conv.lastMessageSenderId !== currentUserId
+  );
+}
+
+export function getShortDisplayName(name: string, maxLen = 12): string {
+  const first = (name || '').trim().split(/\s+/)[0] || 'User';
+  return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
 }
 
 function startOfLocalDay(ts: number): number {

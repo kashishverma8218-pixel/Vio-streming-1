@@ -39,6 +39,7 @@ import {
   Info,
   Square,
   Clock,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   QueuedDmMessage,
@@ -57,20 +58,30 @@ import { SmartZoomImage } from '../SmartZoomImage';
 import { DmChatInfoDrawer } from './DmChatInfoDrawer';
 import { DmPrivacyModal } from './DmPrivacyModal';
 import {
+  DM_LOCAL_NOTE_MAX_LENGTH,
   DM_STICKER_LIST,
   DisappearingMode,
   DmChatThemeId,
+  DmInboxFilter,
+  LocalDmNote,
   buildDmTimelineItems,
+  clearDmDraft,
   formatCallCardMeta,
   formatDateSeparator,
   formatRecordingSeconds,
   getDmChatTheme,
+  getShortDisplayName,
   isSingleEmojiMessage,
+  loadAllDmDrafts,
   loadChatThemeId,
   loadDisappearingSetting,
+  loadLocalDmNote,
   loadRestrictedUserIds,
+  matchesDmInboxFilter,
   saveChatThemeId,
   saveDisappearingSetting,
+  saveDmDraft,
+  saveLocalDmNote,
   saveRestrictedUserIds,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
@@ -144,7 +155,7 @@ interface DirectMessagesViewProps {
   embedded?: boolean;
 }
 
-type InboxTab = 'primary' | 'requests' | 'unread';
+type InboxTab = 'all' | 'primary' | 'requests';
 
 function formatBubbleTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -170,6 +181,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   embedded = false,
 }) => {
   const [inboxTab, setInboxTab] = useState<InboxTab>('primary');
+  const [inboxFilter, setInboxFilter] = useState<DmInboxFilter>('all');
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedConvId, setSelectedConvId] = useState<string | null>(initialConversationId || null);
   const [messages, setMessages] = useState<DmMessage[]>([]);
@@ -179,6 +192,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [otherPresence, setOtherPresence] = useState<DmPresenceSettings | null>(null);
 
   const [draft, setDraft] = useState('');
+  const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
+  const [localNote, setLocalNote] = useState<LocalDmNote | null>(null);
+  const [noteModalOpen, setNoteModalOpen] = useState(false);
+  const [noteInput, setNoteInput] = useState('');
   const [replyTarget, setReplyTarget] = useState<DmReplyPreview | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'stickers'>('emoji');
@@ -294,25 +311,34 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     };
   }, []);
 
-  // Load & sync restricted users privately per signed-in user across devices
+  // Load & sync restricted users, saved drafts, and device-local note per signed-in user
   useEffect(() => {
     if (!currentUser?.uid) {
       setRestrictedUserIds(new Set());
+      setDraftsByConv({});
+      setLocalNote(null);
       return;
     }
     const uid = currentUser.uid;
     setRestrictedUserIds(loadRestrictedUserIds(uid));
+    setDraftsByConv(loadAllDmDrafts(uid));
+    setLocalNote(loadLocalDmNote(uid));
     return subscribeRestrictedUsers(uid, (remoteIds) => {
       setRestrictedUserIds(remoteIds);
       saveRestrictedUserIds(uid, remoteIds);
     });
   }, [currentUser?.uid]);
 
-  // Load per-conversation theme & disappearing preference
+  // Load per-conversation theme, disappearing preference, and auto-saved draft
   useEffect(() => {
     if (!selectedConvId) return;
     setChatThemeId(loadChatThemeId(selectedConvId));
     setDisappearingMode(loadDisappearingSetting(selectedConvId));
+    const saved = currentUser?.uid ? loadAllDmDrafts(currentUser.uid)[selectedConvId] || '' : '';
+    setDraft(saved);
+    if (composerRef.current) {
+      composerRef.current.style.height = 'auto';
+    }
     setInChatSearchOpen(false);
     setInChatSearchQuery('');
     setInChatSearchIdx(0);
@@ -320,7 +346,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     setShowAttachMenu(false);
     setShowEmojiPicker(false);
     setActiveActionMsgId(null);
-  }, [selectedConvId]);
+  }, [selectedConvId, currentUser?.uid]);
 
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setToast({ text, tone });
@@ -585,48 +611,85 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     };
   }, [newChatOpen, directorySearch, currentUser?.uid]);
 
-  // Filtered conversations
-  const { primaryCount, requestsCount, unreadCount, filteredConversations } = useMemo(() => {
+  // Filtered conversations + real peers for quick-access strip
+  const {
+    allCount,
+    primaryCount,
+    requestsCount,
+    unreadCount,
+    unansweredCount,
+    recentPeers,
+    filteredConversations,
+  } = useMemo(() => {
     if (!currentUser) {
-      return { primaryCount: 0, requestsCount: 0, unreadCount: 0, filteredConversations: [] as DmConversation[] };
+      return {
+        allCount: 0,
+        primaryCount: 0,
+        requestsCount: 0,
+        unreadCount: 0,
+        unansweredCount: 0,
+        recentPeers: [] as { convId: string; profile: DmParticipantProfile; unread: number }[],
+        filteredConversations: [] as DmConversation[],
+      };
     }
+    const allVisible: DmConversation[] = [];
     const primary: DmConversation[] = [];
     const requests: DmConversation[] = [];
-    const unread: DmConversation[] = [];
+    let unreadTotal = 0;
+    let unansweredTotal = 0;
+    const peers: { convId: string; profile: DmParticipantProfile; unread: number }[] = [];
+
     for (const c of conversations) {
       if (c.hiddenFor?.includes(currentUser.uid)) continue;
       const other = getParticipantOtherThan(c, currentUser.uid);
       if (other && blockedUserIds.has(other.uid)) continue;
+      allVisible.push(c);
       const isReq =
         (c.status === 'request' && c.initiatorId !== currentUser.uid) ||
         Boolean(other && restrictedUserIds.has(other.uid));
-      if (isReq) requests.push(c);
-      else primary.push(c);
-      if ((c.unreadCounts?.[currentUser.uid] || 0) > 0 && !(other && restrictedUserIds.has(other.uid))) {
-        unread.push(c);
+      if (isReq) {
+        requests.push(c);
+      } else {
+        primary.push(c);
+        const unreadVal = c.unreadCounts?.[currentUser.uid] || 0;
+        if (unreadVal > 0) unreadTotal++;
+        if (matchesDmInboxFilter(c, currentUser.uid, 'unanswered')) unansweredTotal++;
+        if (other && peers.length < 12) {
+          peers.push({ convId: c.id, profile: other, unread: unreadVal });
+        }
       }
     }
 
-    const base = inboxTab === 'requests' ? requests : inboxTab === 'unread' ? unread : primary;
+    const base =
+      inboxTab === 'requests' ? requests : inboxTab === 'all' ? allVisible : primary;
+    const byFilter =
+      inboxTab === 'requests'
+        ? base
+        : base.filter((c) => matchesDmInboxFilter(c, currentUser.uid, inboxFilter));
     const q = searchQuery.trim().toLowerCase();
     const filtered = q
-      ? base.filter((c) => {
+      ? byFilter.filter((c) => {
           const other = getParticipantOtherThan(c, currentUser.uid);
+          const draftText = draftsByConv[c.id] || '';
           return (
             other?.name.toLowerCase().includes(q) ||
             other?.handle.toLowerCase().includes(q) ||
-            c.lastMessageText.toLowerCase().includes(q)
+            c.lastMessageText.toLowerCase().includes(q) ||
+            draftText.toLowerCase().includes(q)
           );
         })
-      : base;
+      : byFilter;
 
     return {
+      allCount: allVisible.length,
       primaryCount: primary.length,
       requestsCount: requests.length,
-      unreadCount: unread.length,
+      unreadCount: unreadTotal,
+      unansweredCount: unansweredTotal,
+      recentPeers: peers,
       filteredConversations: filtered,
     };
-  }, [conversations, currentUser, inboxTab, searchQuery, blockedUserIds, restrictedUserIds]);
+  }, [conversations, currentUser, inboxTab, inboxFilter, searchQuery, blockedUserIds, restrictedUserIds, draftsByConv]);
 
   const combinedMessages = useMemo(() => {
     if (!currentUser) return [];
@@ -864,7 +927,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   }, [stopRecordingStream]);
 
   const handleDraftChange = (value: string) => {
-    setDraft(value.slice(0, DM_MAX_TEXT_LENGTH));
+    const capped = value.slice(0, DM_MAX_TEXT_LENGTH);
+    setDraft(capped);
+    if (currentUser?.uid && selectedConvId) {
+      setDraftsByConv(saveDmDraft(currentUser.uid, selectedConvId, capped));
+    }
     if (composerRef.current) {
       composerRef.current.style.height = 'auto';
       composerRef.current.style.height = `${Math.min(110, composerRef.current.scrollHeight)}px`;
@@ -1029,6 +1096,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const clean = draft.trim();
     if (!clean) return;
     setDraft('');
+    if (currentUser?.uid && selectedConvId) {
+      setDraftsByConv(clearDmDraft(currentUser.uid, selectedConvId));
+    }
     if (composerRef.current) composerRef.current.style.height = 'auto';
     setShowEmojiPicker(false);
     setShowAttachMenu(false);
@@ -1068,6 +1138,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         mediaSize: file.size,
       });
       setDraft('');
+      setDraftsByConv(clearDmDraft(currentUser.uid, selectedConv.id));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not upload attachment.', 'error');
     } finally {
@@ -1151,24 +1222,24 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             : 'mx-auto max-w-xl px-4 py-16'
         }
       >
-        <div className="w-full max-w-md rounded-3xl border border-[var(--border-subtle)] bg-[var(--surface)] p-7 sm:p-8 text-center space-y-5 shadow-sm">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-3xl bg-gradient-to-br from-[#155EEF] via-[#713BFF] to-[#00CFE8] text-white shadow-lg shadow-[#155EEF]/25">
-            <MessageCircle className="h-8 w-8" />
+        <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-7 sm:p-8 text-center space-y-5">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#155EEF]/10 text-[#155EEF] dark:text-[#00CFE8]">
+            <MessageCircle className="h-7 w-7" />
           </div>
-          <div className="space-y-2">
-            <h1 className="font-display text-2xl font-extrabold text-[var(--ink)]">
+          <div className="space-y-1.5">
+            <h1 className="font-display text-xl font-bold text-[var(--ink)]">
               VIO Direct Messages
             </h1>
             <p className="text-sm text-[var(--ink-medium)] max-w-sm mx-auto leading-relaxed">
-              Sign in to chat privately with creators and friends, share VIO videos and Reels, react
-              in real time, and control your messaging privacy.
+              Sign in to chat privately with creators and friends, share VIO videos and Reels, and
+              manage your messaging privacy.
             </p>
           </div>
           <button
             type="button"
             data-no-swipe="true"
             onClick={onOpenAuth}
-            className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#155EEF] to-[#713BFF] hover:brightness-110 px-6 py-2.5 text-sm font-semibold text-white shadow-md shadow-[#155EEF]/25 cursor-pointer"
+            className="inline-flex h-11 items-center gap-2 rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-6 text-sm font-semibold text-white transition-colors cursor-pointer"
           >
             Sign in to Message
           </button>
@@ -1244,65 +1315,104 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           } w-full md:w-[340px] lg:w-[380px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg)]`}
         >
           {/* Inbox Header */}
-          <div className="px-4 pt-4 pb-3 space-y-3 border-b border-[var(--border-subtle)]">
+          <div className="px-4 pt-3.5 pb-0 space-y-3 border-b border-[var(--border-subtle)] bg-[var(--bg)]">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h1 className="font-display text-xl font-extrabold text-[var(--ink)] tracking-tight truncate">
-                  Messages
+                <h1 className="font-display text-[20px] font-bold text-[var(--ink)] tracking-tight truncate leading-tight">
+                  {currentUser.handle || 'Messages'}
                 </h1>
-                {currentUser.handle && (
-                  <p className="text-[11px] text-[var(--ink-medium)] truncate">{currentUser.handle}</p>
-                )}
+                <p className="text-[11px] text-[var(--ink-medium)] truncate">Direct Messages</p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={handleOpenPrivacyModal}
                   title="Messaging privacy"
                   aria-label="Messaging privacy"
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer"
+                  className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                 >
-                  <Shield className="h-4.5 w-4.5" />
+                  <Shield className="h-[19px] w-[19px]" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setNewChatOpen(true)}
                   title="New message"
                   aria-label="New message"
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-r from-[#155EEF] to-[#713BFF] text-white hover:brightness-110 shadow-sm cursor-pointer"
+                  className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                 >
-                  <SquarePen className="h-4.5 w-4.5" />
+                  <SquarePen className="h-[20px] w-[20px]" />
                 </button>
               </div>
             </div>
 
-            {/* Search */}
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--ink-medium)]" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search conversations..."
-                className="w-full rounded-xl bg-[var(--surface)] border border-[var(--ink-faint)] py-2 pl-9 pr-8 text-sm text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:border-[#155EEF] focus:outline-none"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-medium)] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
+            {/* Search + Filter */}
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--ink-medium)]" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search messages"
+                  className="w-full h-9 rounded-xl bg-[var(--surface)] pl-9 pr-8 text-[13px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none focus:ring-1 focus:ring-[#155EEF]/45"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setFilterSheetOpen(true)}
+                aria-label="Filter inbox"
+                className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold transition-colors cursor-pointer ${
+                  inboxFilter !== 'all'
+                    ? 'bg-[#155EEF]/12 text-[#155EEF] dark:text-[#00CFE8]'
+                    : 'bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--card-hover)]'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>
+                  {inboxFilter === 'unread'
+                    ? 'Unread'
+                    : inboxFilter === 'unanswered'
+                    ? 'Unanswered'
+                    : 'Filter'}
+                </span>
+              </button>
             </div>
 
-            {/* Tabs */}
-            <div className="flex gap-1.5">
+            {/* Active Filter Indicator */}
+            {inboxFilter !== 'all' && inboxTab !== 'requests' && (
+              <div className="flex items-center justify-between text-[12px] px-0.5">
+                <span className="text-[var(--ink-medium)]">
+                  Showing{' '}
+                  <span className="font-semibold text-[var(--ink)]">
+                    {inboxFilter === 'unread' ? 'Unread chats' : 'Needs reply'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInboxFilter('all')}
+                  className="font-semibold text-[#155EEF] dark:text-[#00CFE8] hover:underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+
+            {/* Tabs (clean hairline underline) */}
+            <div className="grid grid-cols-3 pt-0.5">
               {(
                 [
+                  { id: 'all', label: 'All', count: allCount },
                   { id: 'primary', label: 'Primary', count: primaryCount },
-                  { id: 'unread', label: 'Unread', count: unreadCount },
                   { id: 'requests', label: 'Requests', count: requestsCount },
                 ] as const
               ).map((tab) => {
@@ -1312,23 +1422,23 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setInboxTab(tab.id)}
-                    className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                    className={`relative flex items-center justify-center gap-1.5 py-2.5 text-[13px] transition-colors cursor-pointer ${
                       active
-                        ? 'bg-[#155EEF]/12 text-[#155EEF] dark:text-[#00CFE8]'
-                        : 'text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)]'
+                        ? 'font-bold text-[var(--ink)]'
+                        : 'font-medium text-[var(--ink-medium)] hover:text-[var(--ink)]'
                     }`}
                   >
                     <span>{tab.label}</span>
-                    {tab.count > 0 && (
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${
-                          tab.id === 'requests' || tab.id === 'unread'
-                            ? 'bg-gradient-to-r from-[#155EEF] to-[#713BFF] text-white'
-                            : 'bg-[var(--ink-faint)] text-[var(--ink)]'
-                        }`}
-                      >
+                    {tab.id === 'requests' && tab.count > 0 && (
+                      <span className="text-[11px] font-semibold text-[#155EEF] dark:text-[#00CFE8]">
                         {tab.count}
                       </span>
+                    )}
+                    {tab.id === 'primary' && unreadCount > 0 && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#155EEF] dark:bg-[#00CFE8]" />
+                    )}
+                    {active && (
+                      <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-[var(--ink)]" />
                     )}
                   </button>
                 );
@@ -1337,7 +1447,78 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           </div>
 
           {/* Conversation list */}
-          <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]/60">
+          <div className="flex-1 overflow-y-auto">
+            {/* Personal local Note & recent real contacts strip */}
+            {inboxTab !== 'requests' && !searchQuery.trim() && (
+              <div className="flex items-start gap-3.5 overflow-x-auto px-4 pt-3.5 pb-2.5 border-b border-[var(--border-subtle)]/60 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {/* User's own device-local note */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNoteInput(localNote?.text || '');
+                    setNoteModalOpen(true);
+                  }}
+                  className="flex flex-col items-center shrink-0 w-[68px] group cursor-pointer"
+                >
+                  <div className="relative pt-4">
+                    <span className="absolute top-0 left-1/2 -translate-x-1/2 max-w-[74px] truncate rounded-xl bg-[var(--surface)] border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-medium)] shadow-xs">
+                      {localNote ? localNote.text : 'Note…'}
+                    </span>
+                    <img
+                      src={currentUser.avatar || DEFAULT_AVATAR_URL}
+                      alt={currentUser.name}
+                      referrerPolicy="no-referrer"
+                      className="h-14 w-14 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
+                    />
+                    <span className="absolute bottom-0 right-0 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] ring-2 ring-[var(--bg)]">
+                      <Plus className="h-3 w-3" />
+                    </span>
+                  </div>
+                  <span className="mt-1.5 text-[11px] font-medium text-[var(--ink-medium)] truncate max-w-full">
+                    Your note
+                  </span>
+                </button>
+
+                {/* Real conversation contacts (no fake users) */}
+                {recentPeers.map((peer) => {
+                  const isActiveThread = peer.convId === selectedConvId;
+                  return (
+                    <button
+                      key={peer.convId}
+                      type="button"
+                      onClick={() => setSelectedConvId(peer.convId)}
+                      className="flex flex-col items-center shrink-0 w-[64px] cursor-pointer"
+                    >
+                      <div className="relative pt-4">
+                        <img
+                          src={peer.profile.avatar || DEFAULT_AVATAR_URL}
+                          alt={peer.profile.name}
+                          referrerPolicy="no-referrer"
+                          className={`h-14 w-14 rounded-full object-cover bg-[var(--thumb-bg)] ${
+                            isActiveThread
+                              ? 'ring-2 ring-[#155EEF]'
+                              : 'ring-1 ring-[var(--border-subtle)]'
+                          }`}
+                        />
+                        {peer.unread > 0 && (
+                          <span className="absolute bottom-0 right-0 h-3.5 w-3.5 rounded-full bg-[#155EEF] ring-2 ring-[var(--bg)]" />
+                        )}
+                      </div>
+                      <span
+                        className={`mt-1.5 text-[11px] truncate max-w-full ${
+                          peer.unread > 0
+                            ? 'font-semibold text-[var(--ink)]'
+                            : 'font-medium text-[var(--ink-medium)]'
+                        }`}
+                      >
+                        {getShortDisplayName(peer.profile.name, 10)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {conversationsError && (
               <div className="m-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 flex items-start gap-2">
                 <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -1345,12 +1526,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               </div>
             )}
             {loadingConversations ? (
-              <div className="p-3 space-y-3">
+              <div className="p-3 space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div key={i} className="flex items-center gap-3 p-2 animate-pulse">
-                    <div className="h-12 w-12 rounded-full bg-[var(--ink-faint)]" />
+                    <div className="h-13 w-13 rounded-full bg-[var(--ink-faint)]" />
                     <div className="flex-1 space-y-2">
-                      <div className="h-3.5 w-1/2 rounded bg-[var(--ink-faint)]" />
+                      <div className="h-3.5 w-2/5 rounded bg-[var(--ink-faint)]" />
                       <div className="h-3 w-3/4 rounded bg-[var(--ink-faint)]" />
                     </div>
                   </div>
@@ -1358,116 +1539,147 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 px-6 text-center space-y-3">
-                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface)] text-[var(--ink-medium)]">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink-medium)]">
                   <MessageCircle className="h-6 w-6" />
                 </div>
-                <div>
-                  <p className="text-sm font-bold text-[var(--ink)]">
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-[var(--ink)]">
                     {inboxTab === 'requests'
-                      ? 'No message requests'
-                      : inboxTab === 'unread'
+                      ? 'No recent message requests'
+                      : inboxFilter === 'unread'
                       ? 'No unread messages'
+                      : inboxFilter === 'unanswered'
+                      ? 'All caught up on replies'
+                      : searchQuery.trim()
+                      ? 'No matching conversations'
                       : 'No conversations yet'}
                   </p>
-                  <p className="text-xs text-[var(--ink-medium)] mt-1">
-                    {inboxTab === 'primary'
-                      ? 'Start a private chat with any VIO creator.'
-                      : 'You are all caught up.'}
+                  <p className="text-xs text-[var(--ink-medium)] max-w-[240px] leading-relaxed">
+                    {inboxTab === 'requests'
+                      ? 'Messages from people you restrict or haven’t accepted will wait privately here.'
+                      : inboxFilter !== 'all'
+                      ? 'Clear the filter to see all your chats.'
+                      : 'Start a private chat with any creator on VIO.'}
                   </p>
                 </div>
-                {inboxTab === 'primary' && (
+                {inboxTab === 'primary' && inboxFilter === 'all' && !searchQuery.trim() && (
                   <button
                     type="button"
                     onClick={() => setNewChatOpen(true)}
-                    className="rounded-full bg-[#155EEF] px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                    className="rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-4 py-2 text-xs font-semibold text-white transition-colors cursor-pointer"
                   >
                     New message
                   </button>
                 )}
               </div>
             ) : (
-              filteredConversations.map((conv) => {
-                const other = getParticipantOtherThan(conv, currentUser.uid);
-                if (!other) return null;
-                const unread = conv.unreadCounts?.[currentUser.uid] || 0;
-                const isSelected = conv.id === selectedConvId;
-                const typingNow = isOtherUserTyping(conv, currentUser.uid);
-                const convMuted = conv.mutedBy?.includes(currentUser.uid);
-                const convRestricted = restrictedUserIds.has(other.uid);
+              <div className="py-1">
+                {filteredConversations.map((conv) => {
+                  const other = getParticipantOtherThan(conv, currentUser.uid);
+                  if (!other) return null;
+                  const unread = conv.unreadCounts?.[currentUser.uid] || 0;
+                  const isSelected = conv.id === selectedConvId;
+                  const typingNow = isOtherUserTyping(conv, currentUser.uid);
+                  const convMuted = conv.mutedBy?.includes(currentUser.uid);
+                  const convRestricted = restrictedUserIds.has(other.uid);
+                  const savedDraft = draftsByConv[conv.id];
+                  const relativeTime = formatRelativeMessageTime(conv.lastMessageAt);
 
-                return (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => setSelectedConvId(conv.id)}
-                    className={`w-full flex items-center gap-3 px-4 py-3 text-left transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#155EEF]/10 dark:bg-[#155EEF]/20'
-                        : 'hover:bg-[var(--card-hover)]/70'
-                    }`}
-                  >
-                    <div
-                      className={`relative shrink-0 rounded-full p-[2px] ${
-                        unread > 0
-                          ? 'bg-gradient-to-br from-[#155EEF] via-[#713BFF] to-[#00CFE8]'
-                          : 'bg-transparent'
+                  return (
+                    <button
+                      key={conv.id}
+                      type="button"
+                      onClick={() => setSelectedConvId(conv.id)}
+                      className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-[var(--surface)]'
+                          : 'hover:bg-[var(--surface)]/55'
                       }`}
                     >
-                      <img
-                        src={other.avatar || DEFAULT_AVATAR_URL}
-                        alt={other.name}
-                        referrerPolicy="no-referrer"
-                        className="h-12 w-12 rounded-full object-cover bg-[var(--thumb-bg)] ring-2 ring-[var(--bg)]"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1 min-w-0">
-                          <span
-                            className={`text-sm truncate ${
-                              unread > 0 ? 'font-bold text-[var(--ink)]' : 'font-semibold text-[var(--ink)]'
-                            }`}
-                          >
-                            {other.name}
-                          </span>
-                          {other.verified && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#00CFE8]" />}
-                          {convMuted && <BellOff className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" />}
-                          {convRestricted && (
-                            <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-400 shrink-0">
-                              Restricted
+                      <div className="relative shrink-0">
+                        <img
+                          src={other.avatar || DEFAULT_AVATAR_URL}
+                          alt={other.name}
+                          referrerPolicy="no-referrer"
+                          className="h-13 w-13 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]/70"
+                        />
+                        {unread > 0 && (
+                          <span className="absolute right-0 bottom-0 h-3 w-3 rounded-full bg-[#155EEF] ring-2 ring-[var(--bg)]" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span
+                              className={`text-[14px] truncate ${
+                                unread > 0
+                                  ? 'font-bold text-[var(--ink)]'
+                                  : 'font-semibold text-[var(--ink)]'
+                              }`}
+                            >
+                              {other.name}
+                            </span>
+                            {other.verified && (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
+                            )}
+                            {convMuted && (
+                              <BellOff className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" />
+                            )}
+                          </div>
+                          {relativeTime && (
+                            <span
+                              className={`text-[11px] shrink-0 ${
+                                unread > 0
+                                  ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
+                                  : 'text-[var(--ink-medium)]'
+                              }`}
+                            >
+                              {relativeTime}
                             </span>
                           )}
                         </div>
-                        <span className="text-[11px] text-[var(--ink-medium)] shrink-0">
-                          {formatRelativeMessageTime(conv.lastMessageAt)}
-                        </span>
+                        <div className="mt-0.5 flex items-center justify-between gap-2">
+                          <p
+                            className={`text-[13px] truncate ${
+                              typingNow
+                                ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
+                                : unread > 0
+                                ? 'font-semibold text-[var(--ink)]'
+                                : 'text-[var(--ink-medium)]'
+                            }`}
+                          >
+                            {typingNow ? (
+                              'Typing...'
+                            ) : savedDraft ? (
+                              <>
+                                <span className="font-semibold text-rose-500">Draft: </span>
+                                <span>{savedDraft}</span>
+                              </>
+                            ) : conv.lastMessageSenderId === currentUser.uid &&
+                              conv.lastMessageText ? (
+                              `You: ${conv.lastMessageText}`
+                            ) : (
+                              conv.lastMessageText || 'Say hello'
+                            )}
+                          </p>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {convRestricted && (
+                              <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                Restricted
+                              </span>
+                            )}
+                            {unread > 0 && (
+                              <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-[#155EEF] text-[10px] font-bold text-white">
+                                {unread > 99 ? '99+' : unread}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-2">
-                        <p
-                          className={`text-xs truncate ${
-                            typingNow
-                              ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
-                              : unread > 0
-                              ? 'font-semibold text-[var(--ink)]'
-                              : 'text-[var(--ink-medium)]'
-                          }`}
-                        >
-                          {typingNow
-                            ? 'Typing...'
-                            : conv.lastMessageSenderId === currentUser.uid && conv.lastMessageText
-                            ? `You: ${conv.lastMessageText}`
-                            : conv.lastMessageText || 'Say hello!'}
-                        </p>
-                        {unread > 0 && (
-                          <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-gradient-to-r from-[#155EEF] to-[#713BFF] text-[10px] font-bold text-white shrink-0">
-                            {unread > 99 ? '99+' : unread}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
         </aside>
@@ -1480,59 +1692,59 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         >
           {!selectedConv || !otherParticipant ? (
             <div className="flex-1 flex flex-col items-center justify-center px-6 text-center space-y-4">
-              <div className="flex h-20 w-20 items-center justify-center rounded-full bg-gradient-to-br from-[#155EEF]/15 via-[#713BFF]/15 to-[#00CFE8]/15 border border-[#155EEF]/20">
-                <MessageCircle className="h-9 w-9 text-[#155EEF] dark:text-[#00CFE8]" />
+              <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[var(--border-subtle)] text-[var(--ink)]">
+                <MessageCircle className="h-7 w-7" />
               </div>
               <div className="space-y-1">
-                <h2 className="font-display text-xl font-bold text-[var(--ink)]">Your Messages</h2>
-                <p className="text-sm text-[var(--ink-medium)] max-w-xs">
-                  Send private photos, videos, VIO Reels, and messages to creators and friends.
+                <h2 className="font-display text-lg font-bold text-[var(--ink)]">Your messages</h2>
+                <p className="text-[13px] text-[var(--ink-medium)] max-w-xs leading-relaxed">
+                  Send private messages, photos, videos, and VIO Reels to creators and friends.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setNewChatOpen(true)}
-                className="rounded-full bg-gradient-to-r from-[#155EEF] to-[#713BFF] hover:brightness-110 px-5 py-2.5 text-sm font-semibold text-white shadow-md shadow-[#155EEF]/25 cursor-pointer"
+                className="rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-5 py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer"
               >
                 Send message
               </button>
             </div>
           ) : (
             <>
-              {/* Instagram-style Chat Header */}
-              <div className={`flex items-center justify-between gap-2 px-2.5 sm:px-4 py-2.5 border-b border-[var(--border-subtle)] bg-gradient-to-r ${activeTheme.headerTintClass} bg-[var(--surface-elevated)] backdrop-blur-md shrink-0`}>
-                <div className="flex items-center gap-2 min-w-0">
+              {/* Clean Chat Header */}
+              <div className="flex items-center justify-between gap-2 px-2.5 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg)]/95 backdrop-blur-sm shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     onClick={() => setSelectedConvId(null)}
                     aria-label="Back to inbox"
-                    className="md:hidden flex h-9 w-9 shrink-0 items-center justify-center rounded-full hover:bg-[var(--card-hover)] text-[var(--ink)] cursor-pointer"
+                    className="md:hidden flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-[var(--card-hover)] text-[var(--ink)] cursor-pointer"
                   >
                     <ArrowLeft className="h-5 w-5" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setChatInfoOpen(true)}
-                    className="flex items-center gap-2.5 min-w-0 text-left rounded-2xl py-1 pr-2 hover:bg-[var(--card-hover)]/60 transition-colors cursor-pointer"
+                    className="flex items-center gap-2.5 min-w-0 text-left rounded-xl py-1 pr-2 hover:bg-[var(--card-hover)]/50 transition-colors cursor-pointer"
                   >
                     <div className="relative shrink-0">
                       <img
                         src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
                         alt={otherParticipant.name}
                         referrerPolicy="no-referrer"
-                        className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
+                        className="h-9 w-9 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
                       />
                       {peerStatus.online && !otherTyping && !isOtherBlocked && (
-                        <span className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-[var(--surface-elevated)]" />
+                        <span className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-[var(--bg)]" />
                       )}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1">
-                        <span className="text-sm font-bold text-[var(--ink)] truncate leading-tight">
+                        <span className="text-[14px] font-bold text-[var(--ink)] truncate leading-tight">
                           {otherParticipant.name}
                         </span>
                         {otherParticipant.verified && (
-                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#00CFE8]" />
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
                         )}
                       </div>
                       <div
@@ -1547,17 +1759,17 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         {isOtherBlocked
                           ? 'Blocked'
                           : isOtherRestricted
-                          ? 'Restricted · Tap for details'
+                          ? 'Restricted · Details'
                           : otherTyping
                           ? 'Typing...'
-                          : peerStatus.text || otherParticipant.handle || 'Tap for chat details'}
+                          : peerStatus.text || otherParticipant.handle || 'Tap for details'}
                       </div>
                     </div>
                   </button>
                 </div>
 
-                {/* Dedicated Audio Call + Video Call + Options */}
-                <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                {/* Audio Call + Video Call + Info */}
+                <div className="flex items-center gap-0.5 shrink-0">
                   {onStartCall && !isOtherBlocked && !isIncomingRequest && (
                     <>
                       <button
@@ -1572,7 +1784,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         }
                         aria-label={`Audio call ${otherParticipant.name}`}
                         title={isOnline ? 'Audio Call' : 'Reconnect to place a call'}
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
                       >
                         <Phone className="h-[19px] w-[19px]" />
                       </button>
@@ -1588,7 +1800,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         }
                         aria-label={`Video call ${otherParticipant.name}`}
                         title={isOnline ? 'Video Call' : 'Reconnect to place a call'}
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
                       >
                         <Video className="h-[21px] w-[21px]" />
                       </button>
@@ -1600,7 +1812,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     onClick={() => setChatInfoOpen(true)}
                     aria-label="Conversation info and privacy"
                     title="Chat Details & Privacy"
-                    className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                   >
                     <Info className="h-[20px] w-[20px]" />
                   </button>
@@ -1719,7 +1931,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               {/* Messages scroll area */}
               <div
                 onClick={() => setActiveActionMsgId(null)}
-                className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-3"
+                className={`flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-2 transition-colors ${activeTheme.threadBgClass}`}
               >
                 {messagesError && (
                   <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 flex items-center gap-2">
@@ -1735,32 +1947,30 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   </div>
                 ) : timelineItems.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-14 text-center space-y-3">
-                    <div className="rounded-full p-[3px] bg-gradient-to-br from-[#155EEF] via-[#713BFF] to-[#00CFE8]">
-                      <img
-                        src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
-                        alt={otherParticipant.name}
-                        referrerPolicy="no-referrer"
-                        className="h-20 w-20 rounded-full object-cover bg-[var(--thumb-bg)] ring-2 ring-[var(--bg)]"
-                      />
-                    </div>
+                    <img
+                      src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                      alt={otherParticipant.name}
+                      referrerPolicy="no-referrer"
+                      className="h-20 w-20 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
+                    />
                     <div>
-                      <div className="font-display font-extrabold text-base text-[var(--ink)]">
+                      <div className="font-display font-bold text-base text-[var(--ink)]">
                         {otherParticipant.name}
                       </div>
                       {otherParticipant.handle && (
                         <div className="text-xs text-[var(--ink-medium)]">{otherParticipant.handle}</div>
                       )}
                     </div>
-                    <p className="text-xs text-[var(--ink-medium)] max-w-xs">
-                      Say hi, send a photo or voice note, or share a VIO video or Reel!
+                    <p className="text-xs text-[var(--ink-medium)] max-w-xs leading-relaxed">
+                      Say hi, send a photo, or share a VIO video or Reel.
                     </p>
                     {otherParticipant.channelId && (
                       <button
                         type="button"
                         onClick={() => onOpenChannel(otherParticipant.channelId!)}
-                        className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                        className="rounded-lg bg-[var(--surface)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                       >
-                        View Profile
+                        View profile
                       </button>
                     )}
                   </div>
@@ -1776,8 +1986,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                       return (
                         <React.Fragment key={item.id}>
                           {showDate && (
-                            <div className="flex justify-center my-3">
-                              <span className="rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-3 py-1 text-[10px] font-semibold text-[var(--ink-medium)]">
+                            <div className="flex justify-center my-4">
+                              <span className="text-[11px] font-medium text-[var(--ink-medium)]">
                                 {formatDateSeparator(item.createdAt)}
                               </span>
                             </div>
@@ -1875,8 +2085,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     return (
                       <React.Fragment key={item.id}>
                         {showDate && (
-                          <div className="flex justify-center my-3">
-                            <span className="rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-3 py-1 text-[10px] font-semibold text-[var(--ink-medium)]">
+                          <div className="flex justify-center my-4">
+                            <span className="text-[11px] font-medium text-[var(--ink-medium)]">
                               {formatDateSeparator(msg.createdAt)}
                             </span>
                           </div>
@@ -1934,8 +2144,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                       : msg.unsent
                                       ? `${bubbleRadius} border border-dashed border-[var(--ink-faint)] bg-transparent px-3.5 py-2 text-xs italic text-[var(--ink-medium)]`
                                       : isMine
-                                      ? `${bubbleRadius} ${activeTheme.gradientClass} shadow-sm`
-                                      : `${bubbleRadius} bg-[var(--surface-elevated)] border border-[var(--border-subtle)] text-[var(--ink)]`
+                                      ? `${bubbleRadius} ${activeTheme.gradientClass}`
+                                      : `${bubbleRadius} ${activeTheme.incomingBubbleClass}`
                                   } ${
                                     isCurrentSearchMatch
                                       ? 'ring-2 ring-[#00CFE8]'
@@ -2448,16 +2658,16 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className="flex items-end gap-1 rounded-[26px] border border-[var(--ink-faint)] bg-[var(--surface)] px-1.5 py-1.5 focus-within:border-[#155EEF]/55 transition-colors">
+                    <div className="flex items-end gap-1 rounded-[26px] border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-1.5 focus-within:border-[var(--ink-medium)]/50 transition-colors">
                       {/* Camera shortcut */}
                       <button
                         type="button"
                         onClick={() => cameraInputRef.current?.click()}
                         title="Camera"
                         aria-label="Open camera"
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} hover:brightness-110 transition-all cursor-pointer`}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} hover:opacity-90 transition-opacity cursor-pointer`}
                       >
-                        <Camera className="h-4.5 w-4.5" />
+                        <Camera className="h-[18px] w-[18px]" />
                       </button>
 
                       {/* Auto-growing Message Input */}
@@ -2473,7 +2683,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                           }
                         }}
                         placeholder="Message..."
-                        className="flex-1 min-w-0 max-h-[110px] resize-none bg-transparent px-2 py-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none leading-snug"
+                        className="flex-1 min-w-0 max-h-[110px] resize-none bg-transparent px-2 py-2 text-[14px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none leading-snug"
                       />
 
                       {draft.trim() ? (
@@ -2481,9 +2691,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                           type="button"
                           onClick={() => void handleSendText()}
                           aria-label="Send message"
-                          className={`flex h-9 px-3.5 shrink-0 items-center justify-center gap-1 rounded-full ${activeTheme.gradientClass} text-xs font-bold hover:brightness-110 transition-all cursor-pointer`}
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} hover:opacity-90 transition-all cursor-pointer`}
                         >
-                          <Send className="h-3.5 w-3.5" />
+                          <Send className="h-4 w-4" />
                         </button>
                       ) : (
                         <div className="flex items-center gap-0.5 shrink-0">
@@ -3044,6 +3254,182 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             alt="Full preview"
             className="max-h-[88dvh] max-w-[94vw]"
           />
+        </div>
+      )}
+
+      {/* INBOX FILTER BOTTOM SHEET */}
+      {filterSheetOpen && (
+        <div
+          onClick={() => setFilterSheetOpen(false)}
+          className="fixed inset-0 z-[82] flex items-end sm:items-center justify-center bg-black/50 p-0 sm:p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Filter messages"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-[var(--surface-elevated)] border-t sm:border border-[var(--border-subtle)] pb-[max(1rem,env(safe-area-inset-bottom))] overflow-hidden"
+          >
+            <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[var(--ink-faint)] sm:hidden" />
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)]">
+              <h3 className="font-display text-[15px] font-bold text-[var(--ink)]">Filter inbox</h3>
+              {inboxFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInboxFilter('all');
+                    setFilterSheetOpen(false);
+                  }}
+                  className="text-xs font-semibold text-[#155EEF] dark:text-[#00CFE8] cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="divide-y divide-[var(--border-subtle)]/60">
+              {(
+                [
+                  {
+                    id: 'all',
+                    title: 'All chats',
+                    desc: 'Show every conversation in this tab',
+                    count: primaryCount,
+                  },
+                  {
+                    id: 'unread',
+                    title: 'Unread',
+                    desc: 'Conversations with unread messages',
+                    count: unreadCount,
+                  },
+                  {
+                    id: 'unanswered',
+                    title: 'Needs reply',
+                    desc: 'Last message is waiting for your response',
+                    count: unansweredCount,
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = inboxFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setInboxFilter(opt.id);
+                      if (inboxTab === 'requests') setInboxTab('primary');
+                      setFilterSheetOpen(false);
+                    }}
+                    className="w-full flex items-center justify-between gap-3 px-5 py-3.5 text-left hover:bg-[var(--card-hover)]/60 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-semibold text-[var(--ink)] flex items-center gap-2">
+                        <span>{opt.title}</span>
+                        {opt.count > 0 && (
+                          <span className="text-xs font-medium text-[var(--ink-medium)]">
+                            {opt.count}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-[var(--ink-medium)] mt-0.5">{opt.desc}</div>
+                    </div>
+                    <span
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                        selected
+                          ? 'border-[#155EEF] bg-[#155EEF] text-white'
+                          : 'border-[var(--ink-faint)]'
+                      }`}
+                    >
+                      {selected && <Check className="h-3 w-3" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PERSONAL DEVICE-LOCAL NOTE MODAL */}
+      {noteModalOpen && (
+        <div
+          onClick={() => setNoteModalOpen(false)}
+          className="fixed inset-0 z-[82] flex items-center justify-center bg-black/55 p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Your status note"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-[15px] font-bold text-[var(--ink)]">Your note</h3>
+              <button
+                type="button"
+                onClick={() => setNoteModalOpen(false)}
+                aria-label="Close note dialog"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <input
+                type="text"
+                autoFocus
+                maxLength={DM_LOCAL_NOTE_MAX_LENGTH}
+                value={noteInput}
+                onChange={(e) => setNoteInput(e.target.value.slice(0, DM_LOCAL_NOTE_MAX_LENGTH))}
+                placeholder="Share a quick thought..."
+                className="w-full rounded-xl bg-[var(--surface)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:border-[#155EEF] focus:outline-none"
+              />
+              <div className="flex items-center justify-between text-[11px] text-[var(--ink-medium)]">
+                <span>Saved on this device only (clears in 24h).</span>
+                <span>
+                  {noteInput.length}/{DM_LOCAL_NOTE_MAX_LENGTH}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {localNote ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveLocalDmNote(currentUser.uid, '');
+                    setLocalNote(next);
+                    setNoteModalOpen(false);
+                    showToast('Note cleared.');
+                  }}
+                  className="text-xs font-semibold text-rose-500 hover:underline cursor-pointer"
+                >
+                  Clear note
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNoteModalOpen(false)}
+                  className="rounded-lg px-3 py-1.5 text-xs font-semibold text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveLocalDmNote(currentUser.uid, noteInput);
+                    setLocalNote(next);
+                    setNoteModalOpen(false);
+                    showToast(next ? 'Note saved on this device.' : 'Note cleared.');
+                  }}
+                  className="rounded-lg bg-[#155EEF] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1049C6] cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

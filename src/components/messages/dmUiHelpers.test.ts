@@ -1,16 +1,38 @@
 import assert from 'node:assert/strict';
 import {
+  DM_LOCAL_NOTE_MAX_LENGTH,
+  DM_LOCAL_NOTE_TTL_MS,
   buildDmTimelineItems,
+  clearDmDraft,
   extractSharedLinksFromMessages,
   formatCallCardMeta,
   formatDateSeparator,
   formatRecordingSeconds,
   getDmChatTheme,
+  getShortDisplayName,
   isSingleEmojiMessage,
+  loadAllDmDrafts,
+  loadDmDraft,
+  loadLocalDmNote,
+  matchesDmInboxFilter,
+  saveDmDraft,
+  saveLocalDmNote,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
 import { DmMessage } from '../../types/messages';
 import { CallSessionDocument } from '../../types/calls';
+
+// In-memory localStorage shim for Node test runner
+const memStore = new Map<string, string>();
+Object.defineProperty(globalThis, 'localStorage', {
+  configurable: true,
+  value: {
+    getItem: (k: string) => (memStore.has(k) ? memStore.get(k)! : null),
+    setItem: (k: string, v: string) => { memStore.set(k, String(v)); },
+    removeItem: (k: string) => { memStore.delete(k); },
+    clear: () => { memStore.clear(); },
+  },
+});
 
 const baseMsg = (overrides: Partial<DmMessage>): DmMessage => ({
   id: 'm1',
@@ -48,9 +70,12 @@ const baseCall = (overrides: Partial<CallSessionDocument>): CallSessionDocument 
   ...overrides,
 });
 
-// 1. Themes fallback
+// 1. Themes fallback & new themes
 assert.equal(getDmChatTheme('unknown').id, 'vio_classic');
 assert.equal(getDmChatTheme('electric_cyan').id, 'electric_cyan');
+assert.equal(getDmChatTheme('sage_calm').id, 'sage_calm');
+assert.equal(getDmChatTheme('rose_quartz').id, 'rose_quartz');
+assert.ok(getDmChatTheme('sage_calm').threadBgClass.length > 0);
 
 // 2. Date separators
 const now = new Date(2026, 11, 27, 15, 0, 0).getTime();
@@ -109,5 +134,44 @@ assert.equal(formatRecordingSeconds(75), '01:15');
 assert.equal(isSingleEmojiMessage('❤️'), true);
 assert.equal(isSingleEmojiMessage('🔥🔥'), true);
 assert.equal(isSingleEmojiMessage('hello'), false);
+
+// 7. Per-conversation drafts (save, load, whitespace clear, length cap)
+memStore.clear();
+saveDmDraft('u1', 'dm_1', 'Hey, call later?');
+assert.equal(loadDmDraft('u1', 'dm_1'), 'Hey, call later?');
+assert.equal(loadAllDmDrafts('u1').dm_1, 'Hey, call later?');
+saveDmDraft('u1', 'dm_2', 'a'.repeat(2500));
+assert.equal(loadDmDraft('u1', 'dm_2').length, 2000);
+saveDmDraft('u1', 'dm_1', '   ');
+assert.equal(loadDmDraft('u1', 'dm_1'), '');
+clearDmDraft('u1', 'dm_2');
+assert.deepEqual(loadAllDmDrafts('u1'), {});
+
+// 8. Local personal note (sanitization, length cap, 24h expiry)
+const baseTime = 1_750_000_000_000;
+const savedNote = saveLocalDmNote('u1', '  Editing   new vlog\n' + 'x'.repeat(80), baseTime);
+assert.ok(savedNote);
+assert.equal(savedNote.text.length, DM_LOCAL_NOTE_MAX_LENGTH);
+assert.ok(savedNote.text.startsWith('Editing new vlog'));
+assert.equal(loadLocalDmNote('u1', baseTime + 1000)?.text, savedNote.text);
+assert.equal(loadLocalDmNote('u1', baseTime + DM_LOCAL_NOTE_TTL_MS + 1), null);
+saveLocalDmNote('u1', '   ', baseTime);
+assert.equal(loadLocalDmNote('u1', baseTime), null);
+
+// 9. Inbox filters (all / unread / unanswered)
+const unreadFromPeer = { unreadCounts: { a: 2 }, lastMessageSenderId: 'b', lastMessageAt: 500 };
+const readFromPeer = { unreadCounts: { a: 0 }, lastMessageSenderId: 'b', lastMessageAt: 500 };
+const sentByMe = { unreadCounts: { a: 0 }, lastMessageSenderId: 'a', lastMessageAt: 500 };
+assert.equal(matchesDmInboxFilter(unreadFromPeer, 'a', 'all'), true);
+assert.equal(matchesDmInboxFilter(unreadFromPeer, 'a', 'unread'), true);
+assert.equal(matchesDmInboxFilter(readFromPeer, 'a', 'unread'), false);
+assert.equal(matchesDmInboxFilter(readFromPeer, 'a', 'unanswered'), true);
+assert.equal(matchesDmInboxFilter(sentByMe, 'a', 'unanswered'), false);
+assert.equal(matchesDmInboxFilter({ unreadCounts: {} }, 'a', 'unanswered'), false);
+
+// 10. Short display name helper
+assert.equal(getShortDisplayName('Rahul Sharma'), 'Rahul');
+assert.equal(getShortDisplayName('Superlongusername', 10), 'Superlong…');
+assert.equal(getShortDisplayName(''), 'User');
 
 console.log('dmUiHelpers.test.ts: ALL PASSED');
