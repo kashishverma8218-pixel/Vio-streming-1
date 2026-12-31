@@ -16,7 +16,9 @@ const isBypassedRequest = (request, url) => {
   if (request.method !== 'GET') return true;
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
   if (request.headers.has('range')) return true;
+  if (request.destination === 'video' || request.destination === 'audio') return true;
   if (url.pathname.startsWith('/api/')) return true;
+  if (url.hostname.endsWith('.r2.cloudflarestorage.com')) return true;
   if (
     url.pathname.startsWith('/node_modules/') ||
     url.pathname.startsWith('/@vite/') ||
@@ -87,7 +89,7 @@ if (workboxLoaded) {
       cacheName: IMAGE_CACHE,
       plugins: [
         new workbox.expiration.ExpirationPlugin({
-          maxEntries: 80,
+          maxEntries: 60,
           maxAgeSeconds: 7 * 24 * 60 * 60,
         }),
       ],

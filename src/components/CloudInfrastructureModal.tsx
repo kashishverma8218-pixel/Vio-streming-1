@@ -73,6 +73,13 @@ interface InfraStatus {
       audioCodec?: string;
     };
   };
+  r2Storage?: {
+    configured?: boolean;
+    accessible?: boolean;
+    bucketName?: string;
+    publicCdnConfigured?: boolean;
+    error?: string | null;
+  };
 }
 
 export const CloudInfrastructureModal: React.FC<CloudInfrastructureModalProps> = ({
@@ -466,6 +473,31 @@ export const CloudInfrastructureModal: React.FC<CloudInfrastructureModalProps> =
                       {data?.cloudStorageAndHls?.hlsTranscoding?.engine || 'Google Cloud Transcoder'}
                     </div>
                   </div>
+                  {data?.r2Storage && (
+                    <div className="p-3 rounded-xl bg-[var(--surface)] border border-[var(--ink-faint)] sm:col-span-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-medium)]">
+                        <span>Cloudflare R2 Personal Vault</span>
+                        <span
+                          className={`font-semibold ${
+                            data.r2Storage.accessible
+                              ? 'text-emerald-500'
+                              : data.r2Storage.configured
+                              ? 'text-rose-500'
+                              : 'text-amber-500'
+                          }`}
+                        >
+                          {data.r2Storage.accessible
+                            ? 'Connected'
+                            : data.r2Storage.configured
+                            ? 'Unreachable'
+                            : 'Setup Needed'}
+                        </span>
+                      </div>
+                      <div className="font-mono font-bold text-[var(--ink)] mt-0.5 truncate">
+                        {data.r2Storage.bucketName || 'Per-user isolated storage (users/{uid}/...)'}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {resolutions.length > 0 && (

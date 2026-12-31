@@ -47,6 +47,7 @@ import {
 } from './server/cdnService';
 import { createManagementRouter } from './server/managementRoutes';
 import { createMusicRouter } from './server/musicRoutes';
+import { createR2Router } from './server/r2Routes';
 import {
   isOriginAllowedByPolicy,
   isPermissionDeniedErr,
@@ -1641,6 +1642,9 @@ async function startServer() {
 
   // 10b. Music System Provider Proxy & Storage Health Routes
   app.use('/api/music', createMusicRouter());
+
+  // 10c. Cloudflare R2 Per-User Cloud Storage & Backup Routes
+  app.use('/api/r2', createR2Router());
 
   // 11. Creator Monetization, Account Management & Owner Administration Routes
   app.use('/api', interactionLimiter, createManagementRouter());

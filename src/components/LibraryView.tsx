@@ -16,15 +16,17 @@ import {
   ChevronDown,
   GripVertical,
   Search,
-  Download
+  Download,
+  HardDrive
 } from 'lucide-react';
 import { VideoItem, Channel, HistoryItem, PlaylistItem, ReelItem } from '../types/video';
 import { VideoCard } from './VideoCard';
 import { EmptyState } from './EmptyState';
+import { LocalVideoVaultPanel } from './LocalVideoVaultPanel';
 import { formatTime } from '../utils/formatTime';
 import { exportPlaylistToCsv } from '../utils/exportPlaylistCsv';
 
-export type LibraryTab = 'history' | 'liked' | 'watchLater' | 'playlists' | 'savedReels';
+export type LibraryTab = 'history' | 'liked' | 'watchLater' | 'playlists' | 'savedReels' | 'localVault';
 
 interface LibraryViewProps {
   initialTab?: LibraryTab;
@@ -289,6 +291,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         >
           <Bookmark className="h-4 w-4" />
           <span className="tabular-nums">Saved Reels ({savedReels.length})</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('localVault')}
+          className={`min-h-[40px] flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+            activeTab === 'localVault'
+              ? 'bg-gradient-to-r from-[#155EEF] to-[#713BFF] text-white shadow-sm shadow-[#155EEF]/25'
+              : 'bg-[var(--surface)] border border-[var(--border-subtle)] text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)]'
+          }`}
+        >
+          <HardDrive className="h-4 w-4" />
+          <span>Local Vault (Offline)</span>
         </button>
       </div>
 
@@ -961,6 +976,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {activeTab === 'localVault' && (
+        <div className="space-y-4">
+          <h2 className="text-lg font-bold text-[var(--ink)] pb-2 border-b border-[var(--ink-faint)]">
+            Local Vault (Inside App · No Server Needed)
+          </h2>
+          <LocalVideoVaultPanel />
         </div>
       )}
     </div>

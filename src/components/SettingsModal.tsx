@@ -20,11 +20,13 @@ import {
   Volume2,
   VolumeX,
   Square,
-  Music
+  Music,
+  HardDrive
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage, APP_LANGUAGES, filterLanguages, detectBrowserLanguage } from '../context/LanguageContext';
 import { CloudInfrastructureModal } from './CloudInfrastructureModal';
+import { CloudStorageTab } from './settings/CloudStorageTab';
 import { Channel } from '../types/video';
 import {
   showAdPrivacyOptionsForm,
@@ -54,7 +56,7 @@ interface SettingsModalProps {
   channelsMap?: Record<string, Channel>;
   onUnblockChannel?: (channelId: string) => void;
   onDeleteAccount?: () => Promise<void>;
-  initialTab?: 'account' | 'playback' | 'notifications' | 'privacy' | 'appearance';
+  initialTab?: 'account' | 'playback' | 'storage' | 'notifications' | 'privacy' | 'appearance';
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -76,7 +78,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { currentUser, userProfile, signOutUser } = useAuth();
   const { language, setLanguage, t } = useLanguage();
   const [langQuery, setLangQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'account' | 'playback' | 'notifications' | 'privacy' | 'appearance'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'account' | 'playback' | 'storage' | 'notifications' | 'privacy' | 'appearance'>(initialTab);
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -286,6 +288,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <button
                 type="button"
+                onClick={() => setActiveTab('storage')}
+                className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  activeTab === 'storage'
+                    ? 'bg-[#155EEF]/15 text-[#155EEF] dark:text-[#00CFE8]'
+                    : 'text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <HardDrive className="h-4 w-4 shrink-0" />
+                <span>Storage &amp; Cloud</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab('notifications')}
                 className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                   activeTab === 'notifications'
@@ -336,7 +351,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center justify-between pb-4 mb-4 border-b border-[var(--ink-faint)]">
             <div>
               <h3 className="text-lg font-bold text-[var(--ink)] capitalize">
-                {activeTab === 'playback' ? 'Playback Controls & Quality' : activeTab}
+                {activeTab === 'playback'
+                  ? 'Playback Controls & Quality'
+                  : activeTab === 'storage'
+                  ? 'Storage & Cloudflare R2 Vault'
+                  : activeTab}
               </h3>
               <p className="text-xs text-[var(--ink-medium)]">
                 Manage your viewing experience and personalization settings
@@ -581,6 +600,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* TAB: STORAGE & CLOUD (Cloudflare R2 + Zero-Phone-Load) */}
+          {activeTab === 'storage' && (
+            <CloudStorageTab
+              onOpenAuth={
+                onOpenAuth
+                  ? () => {
+                      onClose();
+                      onOpenAuth();
+                    }
+                  : undefined
+              }
+              onNotify={(msg) => showSavedBadge(msg)}
+              onPreferencesRestored={() => onPreferencesChange?.()}
+            />
           )}
 
           {/* TAB 3: NOTIFICATIONS */}

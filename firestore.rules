@@ -1470,7 +1470,7 @@ service cloud.firestore {
         && d.status in ['active', 'request']
         && d.lastMessageText is string
         && d.lastMessageText.size() <= 200
-        && d.lastMessageType in ['text', 'image', 'video', 'video_share', 'reel_share', 'unsent', 'none']
+        && d.lastMessageType in ['text', 'image', 'video', 'audio', 'document', 'video_share', 'reel_share', 'unsent', 'none']
         && d.participantProfiles is map
         && d.participantProfiles.size() == 2
         && d.unreadCounts is map
@@ -1504,7 +1504,7 @@ service cloud.firestore {
         ))
         && (!changed.hasAny(['lastMessageType']) || (
           request.resource.data.lastMessageType in [
-            'text', 'image', 'video', 'video_share', 'reel_share', 'unsent', 'none'
+            'text', 'image', 'video', 'audio', 'document', 'video_share', 'reel_share', 'unsent', 'none'
           ]
         ))
         && (!changed.hasAny(['status']) || (
@@ -1525,6 +1525,15 @@ service cloud.firestore {
         ));
     }
 
+    function isValidDmMimeForType(msgType, mime) {
+      return mime is string && (
+        (msgType == 'image' && mime.matches('^image/(jpeg|jpg|png|webp|gif)$'))
+        || (msgType == 'video' && mime.matches('^video/(mp4|quicktime|webm|x-m4v)$'))
+        || (msgType == 'audio' && mime.matches('^audio/(webm|mp4|mpeg|ogg|wav)$'))
+        || (msgType == 'document' && mime.matches('^(application/pdf|text/plain|text/csv|application/msword|application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|spreadsheetml\\.sheet|presentationml\\.presentation)|application/vnd\\.ms-excel|application/vnd\\.ms-powerpoint)$'))
+      );
+    }
+
     function isValidDmMessageCreate(conversationId, messageId) {
       let d = request.resource.data;
       let convPath = /databases/$(database)/documents/conversations/$(conversationId);
@@ -1543,28 +1552,77 @@ service cloud.firestore {
         && d.keys().hasOnly([
           'id', 'conversationId', 'senderId', 'recipientId', 'type', 'text',
           'mediaUrl', 'mediaStoragePath', 'mediaMimeType', 'mediaName', 'mediaSize',
-          'sharedContent', 'replyTo', 'reactions', 'deletedFor', 'unsent',
-          'clientId', 'createdAt', 'updatedAt'
+          'audioDurationSec', 'sharedContent', 'replyTo', 'forwarded', 'expiresAt',
+          'reactions', 'deletedFor', 'unsent', 'clientId', 'createdAt', 'updatedAt'
         ])
         && d.id == messageId
         && d.conversationId == conversationId
         && d.senderId == request.auth.uid
-        && d.type in ['text', 'image', 'video', 'video_share', 'reel_share']
+        && d.type in ['text', 'image', 'video', 'audio', 'document', 'video_share', 'reel_share']
         && d.text is string
         && d.text.size() <= 2000
         && (d.type != 'text' || d.text.size() > 0)
-        && (!('mediaUrl' in d) || (d.mediaUrl is string && d.mediaUrl.matches('^https://.*')))
+        && (!(d.type in ['image', 'video', 'audio', 'document']) || (
+          'mediaUrl' in d
+          && d.mediaUrl is string
+          && d.mediaUrl.size() <= 2048
+          && d.mediaUrl.matches('^https://.*')
+        ))
+        && (!('mediaUrl' in d) || (d.mediaUrl is string && d.mediaUrl.size() <= 2048 && d.mediaUrl.matches('^https://.*')))
+        && (!('mediaStoragePath' in d) || (
+          d.mediaStoragePath is string
+          && d.mediaStoragePath.size() <= 320
+          && !d.mediaStoragePath.matches('.*\\.\\..*')
+          && d.mediaStoragePath.matches('^dmMedia/dm_[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/[a-zA-Z0-9._-]+$')
+        ))
+        && (!('mediaName' in d) || (d.mediaName is string && d.mediaName.size() <= 140))
+        && (!('mediaMimeType' in d) || isValidDmMimeForType(d.type, d.mediaMimeType))
         && (!('mediaSize' in d) || (
           d.mediaSize is int
+          && d.mediaSize > 0
           && ((d.type == 'image' && d.mediaSize <= 5242880)
-            || (d.type == 'video' && d.mediaSize <= 52428800))
+            || (d.type == 'video' && d.mediaSize <= 52428800)
+            || (d.type == 'audio' && d.mediaSize <= 10485760)
+            || (d.type == 'document' && d.mediaSize <= 15728640))
         ))
+        && (!('audioDurationSec' in d) || (
+          d.type == 'audio'
+          && d.audioDurationSec is int
+          && d.audioDurationSec >= 0
+          && d.audioDurationSec <= 300
+        ))
+        && (!('forwarded' in d) || d.forwarded is bool)
+        && (!('expiresAt' in d) || (
+          d.expiresAt is timestamp
+          && d.expiresAt > request.time
+          && d.expiresAt <= request.time + duration.value(8, 'd')
+        ))
+        && (!('clientId' in d) || (d.clientId is string && d.clientId.size() <= 64 && d.clientId.matches('^[a-zA-Z0-9_-]+$')))
+        && (!('sharedContent' in d) || d.sharedContent is map)
+        && (!('replyTo' in d) || d.replyTo is map)
         && d.reactions is map
         && d.reactions.size() == 0
         && d.deletedFor is list
         && d.deletedFor.size() == 0
         && d.unsent == false
         && d.createdAt is int
+        && d.updatedAt is int;
+    }
+
+    function isValidDmPrivatePreferences(uid) {
+      let d = request.resource.data;
+      return d.uid == uid
+        && d.keys().hasOnly(['uid', 'drafts', 'themes', 'note', 'updatedAt'])
+        && (!('drafts' in d) || (d.drafts is map && d.drafts.size() <= 100))
+        && (!('themes' in d) || (d.themes is map && d.themes.size() <= 200))
+        && (!('note' in d) || d.note == null || (
+          d.note is map
+          && d.note.keys().hasAll(['text', 'updatedAt'])
+          && d.note.keys().hasOnly(['text', 'updatedAt'])
+          && d.note.text is string
+          && d.note.text.size() <= 120
+          && d.note.updatedAt is int
+        ))
         && d.updatedAt is int;
     }
 
@@ -1586,25 +1644,56 @@ service cloud.firestore {
         allow get, list: if isConversationParticipant(conversationId);
         allow create: if isValidDmMessageCreate(conversationId, messageId);
         allow update: if isConversationParticipant(conversationId)
+          && isValidId(messageId)
           && request.resource.data.id == resource.data.id
           && request.resource.data.conversationId == resource.data.conversationId
           && request.resource.data.senderId == resource.data.senderId
           && request.resource.data.recipientId == resource.data.recipientId
+          && request.resource.data.type == resource.data.type
           && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt is int
           && (
+            // 1. Sender unsend (irreversible)
             (request.auth.uid == resource.data.senderId
+              && resource.data.unsent == false
               && request.resource.data.unsent == true
               && request.resource.data.text == ''
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 'unsent', 'text', 'mediaUrl', 'mediaStoragePath', 'mediaMimeType',
-                'mediaName', 'mediaSize', 'sharedContent', 'reactions', 'updatedAt'
+                'mediaName', 'mediaSize', 'audioDurationSec', 'sharedContent',
+                'reactions', 'isEdited', 'editedAt', 'pinnedAt', 'pinnedBy', 'updatedAt'
               ]))
-            || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+            // 2. Per-user emoji reaction toggle
+            || (resource.data.unsent == false
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+              && request.resource.data.reactions is map
               && request.resource.data.reactions.diff(resource.data.reactions).affectedKeys().hasOnly([request.auth.uid]))
+            // 3. Delete for me (append-only for caller UID)
             || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deletedFor', 'updatedAt'])
               && request.resource.data.deletedFor is list
+              && request.resource.data.deletedFor.size() <= 2
               && request.resource.data.deletedFor.hasAll(resource.data.deletedFor)
               && request.resource.data.deletedFor.toSet().difference(resource.data.deletedFor.toSet()).hasOnly([request.auth.uid]))
+            // 4. Sender-only text edit (cannot edit peer messages or non-text/unsent messages)
+            || (request.auth.uid == resource.data.senderId
+              && resource.data.unsent == false
+              && resource.data.type == 'text'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'text', 'isEdited', 'editedAt', 'updatedAt'
+              ])
+              && request.resource.data.text is string
+              && request.resource.data.text.size() > 0
+              && request.resource.data.text.size() <= 2000
+              && request.resource.data.isEdited == true
+              && request.resource.data.editedAt is int)
+            // 5. Participant pin / unpin (atomic pair: both pinnedAt & pinnedBy present or both removed)
+            || (resource.data.unsent == false
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'pinnedAt', 'pinnedBy', 'updatedAt'
+              ])
+              && ('pinnedAt' in request.resource.data) == ('pinnedBy' in request.resource.data)
+              && (!('pinnedAt' in request.resource.data) || request.resource.data.pinnedAt is int)
+              && (!('pinnedBy' in request.resource.data) || request.resource.data.pinnedBy == request.auth.uid))
           );
         allow delete: if isAdmin();
       }
@@ -1636,21 +1725,23 @@ service cloud.firestore {
         && request.resource.data.updatedAt is int;
       allow delete: if isOwner(uid) || isAdmin();
 
-      // Strictly private per-user DM safety settings (never readable by other users)
+      // Strictly private per-user DM safety settings & synced preferences (never readable by other users)
       match /private/{docId} {
         allow get: if isOwner(uid) || isAdmin();
         allow list: if false;
-        allow create, update: if isOwner(uid)
-          && docId == 'settings'
-          && request.resource.data.uid == uid
-          && request.resource.data.keys().hasOnly(['uid', 'restrictedUserIds', 'updatedAt'])
-          && request.resource.data.restrictedUserIds is list
-          && request.resource.data.restrictedUserIds.size() <= 200
-          && (request.resource.data.restrictedUserIds.size() == 0 || (
-            request.resource.data.restrictedUserIds[0] is string
-            && request.resource.data.restrictedUserIds[0].size() <= 128
-          ))
-          && request.resource.data.updatedAt is int;
+        allow create, update: if isOwner(uid) && (
+          (docId == 'settings'
+            && request.resource.data.uid == uid
+            && request.resource.data.keys().hasOnly(['uid', 'restrictedUserIds', 'updatedAt'])
+            && request.resource.data.restrictedUserIds is list
+            && request.resource.data.restrictedUserIds.size() <= 200
+            && (request.resource.data.restrictedUserIds.size() == 0 || (
+              request.resource.data.restrictedUserIds[0] is string
+              && request.resource.data.restrictedUserIds[0].size() <= 128
+            ))
+            && request.resource.data.updatedAt is int)
+          || (docId == 'preferences' && isValidDmPrivatePreferences(uid))
+        );
         allow delete: if isOwner(uid) || isAdmin();
       }
     }

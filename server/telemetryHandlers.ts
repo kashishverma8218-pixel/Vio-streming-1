@@ -9,6 +9,7 @@ import {
   resolveVerifiedAdminEligibility,
 } from './firebaseAdmin';
 import { checkBucketHealth } from './storageService';
+import { checkR2Health } from './r2StorageService';
 import { checkTranscoderApiHealth } from './transcoderService';
 import { originEdgeCache } from './cdnService';
 import { sanitizeLogError } from './securityHelpers';
@@ -62,10 +63,11 @@ export function createHealthHandler(deps: TelemetryRouteDependencies = {}) {
   return async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const [bucketHealth, transcoderHealth, firestoreAdminHealth] = await Promise.all([
+      const [bucketHealth, transcoderHealth, firestoreAdminHealth, r2Health] = await Promise.all([
         checkBucket(),
         checkTranscoder(),
         checkFirestore(),
+        checkR2Health(),
       ]);
 
       const playbackReady = cfg.nodeEnv !== 'production' || cfg.hasPersistentPlaybackSecret;
@@ -82,6 +84,8 @@ export function createHealthHandler(deps: TelemetryRouteDependencies = {}) {
         hlsProtocolVersion: 7,
         readiness: {
           storageReady: Boolean(bucketHealth.accessible),
+          r2Configured: Boolean(r2Health.configured),
+          r2Ready: Boolean(r2Health.accessible),
           transcoderReady: Boolean(transcoderHealth.accessible),
           firestoreReady: Boolean(firestoreAdminHealth.accessible),
           playbackReady: Boolean(playbackReady),
@@ -131,10 +135,11 @@ export function createInfrastructureStatusHandler(deps: TelemetryRouteDependenci
       );
       const isAdmin = adminEligibility.isAdmin;
 
-      const [bucketHealth, transcoderHealth, firestoreAdminHealth] = await Promise.all([
+      const [bucketHealth, transcoderHealth, firestoreAdminHealth, r2Health] = await Promise.all([
         checkBucket(),
         checkTranscoder(),
         checkFirestore(),
+        checkR2Health(),
       ]);
 
       const operationalStatus =
@@ -175,6 +180,11 @@ export function createInfrastructureStatusHandler(deps: TelemetryRouteDependenci
               manifestType: 'HLS (master.m3u8)',
               audioCodec: 'AAC-LC 128kbps Stereo',
             },
+          },
+          r2Storage: {
+            configured: r2Health.configured,
+            accessible: r2Health.accessible,
+            publicCdnConfigured: r2Health.publicCdnConfigured,
           },
         });
       }
@@ -260,6 +270,13 @@ export function createInfrastructureStatusHandler(deps: TelemetryRouteDependenci
             manifestType: 'HLS (master.m3u8)',
             audioCodec: 'AAC-LC 128kbps Stereo',
           },
+        },
+        r2Storage: {
+          configured: r2Health.configured,
+          accessible: r2Health.accessible,
+          bucketName: r2Health.bucketName || 'unconfigured',
+          publicCdnConfigured: r2Health.publicCdnConfigured,
+          error: r2Health.error || null,
         },
       });
     } catch (err) {

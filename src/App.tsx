@@ -779,7 +779,7 @@ function MainApp() {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [mobileCreateSheetOpen, setMobileCreateSheetOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'account' | 'playback' | 'notifications' | 'privacy' | 'appearance'>('account');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'account' | 'playback' | 'storage' | 'notifications' | 'privacy' | 'appearance'>('account');
 
   const [saveHistoryPref, setSaveHistoryPref] = useState<boolean>(() => {
     return localStorage.getItem('vio_pref_save_history') !== 'false';

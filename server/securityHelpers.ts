@@ -133,7 +133,7 @@ export function sanitizeLogError(err: any): string {
     raw = raw.split(serverConfig.playbackTokenSecret).join('[REDACTED_SECRET]');
   }
   return raw
-    .replace(/([?&](?:pt|token|sig|secret|X-Goog-Signature|X-Goog-Credential|key)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:pt|token|sig|secret|X-Goog-Signature|X-Goog-Credential|X-Amz-Signature|X-Amz-Credential|key)=)[^&\s]+/gi, '$1[REDACTED]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
     .replace(/(X-Upload-Session-Token[:=]\s*)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
 }
