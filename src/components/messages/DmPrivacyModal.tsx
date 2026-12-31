@@ -27,16 +27,26 @@ interface SwitchRowProps {
   title: string;
   description: string;
   checked: boolean;
+  disabled?: boolean;
   onToggle: (next: boolean) => void;
 }
 
-const SwitchRow: React.FC<SwitchRowProps> = ({ title, description, checked, onToggle }) => (
+const SwitchRow: React.FC<SwitchRowProps> = ({
+  title,
+  description,
+  checked,
+  disabled = false,
+  onToggle,
+}) => (
   <button
     type="button"
     role="switch"
     aria-checked={checked}
-    onClick={() => onToggle(!checked)}
-    className="w-full flex items-center justify-between gap-4 py-3 text-left cursor-pointer group"
+    disabled={disabled}
+    onClick={() => !disabled && onToggle(!checked)}
+    className={`w-full flex items-center justify-between gap-4 py-3 text-left group ${
+      disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+    }`}
   >
     <div className="min-w-0">
       <div className="text-sm font-semibold text-[var(--ink)]">{title}</div>
@@ -44,9 +54,7 @@ const SwitchRow: React.FC<SwitchRowProps> = ({ title, description, checked, onTo
     </div>
     <span
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-        checked
-          ? 'bg-gradient-to-r from-[#155EEF] to-[#713BFF]'
-          : 'bg-[var(--ink-faint)]'
+        checked ? 'bg-[#155EEF]' : 'bg-[var(--ink-faint)]'
       }`}
     >
       <span
@@ -97,7 +105,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-[var(--border-subtle)] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#155EEF] to-[#713BFF] text-white shadow-sm">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#155EEF]/12 text-[#155EEF] dark:text-[#00CFE8]">
               <Shield className="h-4.5 w-4.5" />
             </span>
             <div className="min-w-0">
@@ -145,7 +153,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
                         }
                         className={`rounded-xl border px-2 py-2 text-center transition-all cursor-pointer ${
                           active
-                            ? 'border-[#155EEF] bg-gradient-to-r from-[#155EEF]/15 to-[#713BFF]/15 text-[#155EEF] dark:text-[#00CFE8] font-bold'
+                            ? 'border-[#155EEF] bg-[#155EEF]/12 text-[#155EEF] dark:text-[#00CFE8] font-bold'
                             : 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--ink-medium)] hover:text-[var(--ink)] font-medium'
                         }`}
                       >
@@ -166,7 +174,12 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
               <div className="border-t border-[var(--border-subtle)] pt-1">
                 <SwitchRow
                   title="Allow requests from unknown users"
-                  description="Let people outside your follows send a message request for you to review."
+                  description={
+                    draft.allowMessageRequests === 'none'
+                      ? 'Unavailable while "Who can message me" is set to Nobody.'
+                      : 'Let people outside your follows send a message request for you to review.'
+                  }
+                  disabled={draft.allowMessageRequests === 'none'}
                   checked={allowUnknown && draft.allowMessageRequests !== 'none'}
                   onToggle={(next) => onChange({ ...draft, allowUnknownRequests: next })}
                 />
@@ -327,7 +340,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
             type="button"
             disabled={saving}
             onClick={onSave}
-            className="rounded-full bg-gradient-to-r from-[#155EEF] to-[#713BFF] hover:brightness-110 px-5 py-2 text-xs font-bold text-white shadow-sm cursor-pointer disabled:opacity-50"
+            className="rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-5 py-2 text-xs font-bold text-white shadow-sm cursor-pointer disabled:opacity-50"
           >
             {saving ? 'Saving...' : 'Save Settings'}
           </button>

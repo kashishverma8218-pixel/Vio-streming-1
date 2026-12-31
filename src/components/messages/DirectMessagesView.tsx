@@ -40,6 +40,13 @@ import {
   Square,
   Clock,
   SlidersHorizontal,
+  FileText,
+  Forward,
+  Pause,
+  Pencil,
+  Pin,
+  PinOff,
+  RefreshCw,
 } from 'lucide-react';
 import {
   QueuedDmMessage,
@@ -59,6 +66,7 @@ import { DmChatInfoDrawer } from './DmChatInfoDrawer';
 import { DmPrivacyModal } from './DmPrivacyModal';
 import {
   DM_LOCAL_NOTE_MAX_LENGTH,
+  DM_NOTE_QUICK_CHIPS,
   DM_STICKER_LIST,
   DisappearingMode,
   DmChatThemeId,
@@ -68,20 +76,25 @@ import {
   clearDmDraft,
   formatCallCardMeta,
   formatDateSeparator,
+  formatExactTimestamp,
   formatRecordingSeconds,
   getDmChatTheme,
   getShortDisplayName,
   isSingleEmojiMessage,
+  loadAllChatThemeIds,
   loadAllDmDrafts,
   loadChatThemeId,
   loadDisappearingSetting,
   loadLocalDmNote,
+  loadPinnedMessageId,
   loadRestrictedUserIds,
   matchesDmInboxFilter,
+  mergeStringRecord,
   saveChatThemeId,
   saveDisappearingSetting,
   saveDmDraft,
   saveLocalDmNote,
+  savePinnedMessageId,
   saveRestrictedUserIds,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
@@ -105,7 +118,9 @@ import {
   deleteConversationForMe,
   deleteMessageForMe,
   deriveMessageDeliveryState,
+  editDmMessage,
   fetchMessageableUsers,
+  formatFileSize,
   formatPresenceLabel,
   formatRelativeMessageTime,
   getOrCreateConversation,
@@ -118,14 +133,19 @@ import {
   sendDmMessage,
   setTypingStatus,
   subscribeMessages,
+  subscribePrivateDmPreferences,
   subscribeRestrictedUsers,
   subscribeUserPresence,
+  syncPrivateDmPreferences,
   syncRestrictedUsers,
   toggleMessageReaction,
   toggleMuteConversation,
+  togglePinDmMessage,
   unblockUserDm,
   unsendDmMessage,
+  uploadDmDocument,
   uploadDmMedia,
+  validateDmDocumentFile,
   validateDmMediaFile,
 } from '../../services/dmService';
 import { Channel, ReelItem, VideoItem } from '../../types/video';
@@ -197,12 +217,23 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [noteModalOpen, setNoteModalOpen] = useState(false);
   const [noteInput, setNoteInput] = useState('');
   const [replyTarget, setReplyTarget] = useState<DmReplyPreview | null>(null);
+  const [editingMsg, setEditingMsg] = useState<DmMessage | null>(null);
+  const [forwardingMsg, setForwardingMsg] = useState<DmMessage | null>(null);
+  const [forwardSearch, setForwardSearch] = useState('');
+  const [forwardingToConvId, setForwardingToConvId] = useState<string | null>(null);
+  const [pinnedMsgId, setPinnedMsgId] = useState<string | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'stickers'>('emoji');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showSharePicker, setShowSharePicker] = useState(false);
   const [sharePickerTab, setSharePickerTab] = useState<'videos' | 'reels'>('videos');
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [failedUpload, setFailedUpload] = useState<{
+    file: File;
+    kind: 'media' | 'document';
+    error: string;
+  } | null>(null);
+  const [brokenImageIds, setBrokenImageIds] = useState<Set<string>>(() => new Set());
   const [activeActionMsgId, setActiveActionMsgId] = useState<string | null>(null);
   const [chatInfoOpen, setChatInfoOpen] = useState(false);
   const [lightboxMedia, setLightboxMedia] = useState<{ url: string; kind: 'image' | 'video' } | null>(null);
@@ -229,11 +260,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   // Double-tap heart burst animation
   const [heartBurstMsgId, setHeartBurstMsgId] = useState<string | null>(null);
 
-  // Voice recording preview (MediaRecorder — honest cloud upload notice)
+  // Voice recording preview (MediaRecorder — Storage allows audio <= 10 MB; Firestore rule pending)
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [recordedVoiceUrl, setRecordedVoiceUrl] = useState<string | null>(null);
   const [recordedVoiceDuration, setRecordedVoiceDuration] = useState(0);
+  const [isVoicePlaying, setIsVoicePlaying] = useState(false);
+  const [voicePlaybackRate, setVoicePlaybackRate] = useState<1 | 1.5 | 2>(1);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
   const recordingStreamRef = useRef<MediaStream | null>(null);
@@ -266,10 +300,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
+  const draftSyncTimerRef = useRef<number | null>(null);
+  const selectedConvIdRef = useRef<string | null>(selectedConvId);
+  selectedConvIdRef.current = selectedConvId;
   const lastTypingSentRef = useRef<number>(0);
   const lastTapRef = useRef<{ msgId: string; ts: number }>({ msgId: '', ts: 0 });
   const longPressTimerRef = useRef<number | null>(null);
@@ -311,7 +349,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     };
   }, []);
 
-  // Load & sync restricted users, saved drafts, and device-local note per signed-in user
+  // Load & sync restricted users, saved drafts, themes, and personal note per signed-in user
   useEffect(() => {
     if (!currentUser?.uid) {
       setRestrictedUserIds(new Set());
@@ -323,22 +361,62 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     setRestrictedUserIds(loadRestrictedUserIds(uid));
     setDraftsByConv(loadAllDmDrafts(uid));
     setLocalNote(loadLocalDmNote(uid));
-    return subscribeRestrictedUsers(uid, (remoteIds) => {
+    const unsubRestricted = subscribeRestrictedUsers(uid, (remoteIds) => {
       setRestrictedUserIds(remoteIds);
       saveRestrictedUserIds(uid, remoteIds);
     });
+    const unsubPrefs = subscribePrivateDmPreferences(uid, (prefs) => {
+      if (prefs.drafts) {
+        setDraftsByConv((prev) => {
+          const merged = mergeStringRecord(prev, prefs.drafts, false);
+          Object.entries(merged).forEach(([cid, val]) => saveDmDraft(uid, cid, val));
+          return merged;
+        });
+      }
+      if (prefs.themes) {
+        Object.entries(prefs.themes).forEach(([cid, tid]) => {
+          if (tid) saveChatThemeId(cid, tid as DmChatThemeId);
+        });
+        const activeId = selectedConvIdRef.current;
+        if (activeId && prefs.themes[activeId]) {
+          setChatThemeId(prefs.themes[activeId] as DmChatThemeId);
+        }
+      }
+      if (prefs.note && typeof prefs.note.text === 'string' && typeof prefs.note.updatedAt === 'number') {
+        const synced = saveLocalDmNote(uid, prefs.note.text, prefs.note.updatedAt);
+        if (synced) setLocalNote(synced);
+      }
+    });
+    return () => {
+      unsubRestricted();
+      unsubPrefs();
+    };
   }, [currentUser?.uid]);
 
-  // Load per-conversation theme, disappearing preference, and auto-saved draft
+  // Load per-conversation theme, disappearing preference, pinned message, and auto-saved draft
   useEffect(() => {
-    if (!selectedConvId) return;
+    if (!selectedConvId) {
+      setDraft('');
+      setEditingMsg(null);
+      setPinnedMsgId(null);
+      setFailedUpload(null);
+      return;
+    }
     setChatThemeId(loadChatThemeId(selectedConvId));
     setDisappearingMode(loadDisappearingSetting(selectedConvId));
+    setPinnedMsgId(loadPinnedMessageId(selectedConvId));
     const saved = currentUser?.uid ? loadAllDmDrafts(currentUser.uid)[selectedConvId] || '' : '';
     setDraft(saved);
-    if (composerRef.current) {
-      composerRef.current.style.height = 'auto';
-    }
+    setEditingMsg(null);
+    setFailedUpload(null);
+    window.requestAnimationFrame(() => {
+      if (composerRef.current) {
+        composerRef.current.style.height = 'auto';
+        if (saved) {
+          composerRef.current.style.height = `${Math.min(110, composerRef.current.scrollHeight)}px`;
+        }
+      }
+    });
     setInChatSearchOpen(false);
     setInChatSearchQuery('');
     setInChatSearchIdx(0);
@@ -589,6 +667,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     return () => {
       if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
       recordingStreamRef.current?.getTracks().forEach((t) => t.stop());
       if (recordedVoiceUrl) URL.revokeObjectURL(recordedVoiceUrl);
     };
@@ -617,7 +696,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     primaryCount,
     requestsCount,
     unreadCount,
-    unansweredCount,
+    activeTabCount,
+    activeTabUnreadCount,
+    activeTabUnansweredCount,
     recentPeers,
     filteredConversations,
   } = useMemo(() => {
@@ -627,7 +708,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         primaryCount: 0,
         requestsCount: 0,
         unreadCount: 0,
-        unansweredCount: 0,
+        activeTabCount: 0,
+        activeTabUnreadCount: 0,
+        activeTabUnansweredCount: 0,
         recentPeers: [] as { convId: string; profile: DmParticipantProfile; unread: number }[],
         filteredConversations: [] as DmConversation[],
       };
@@ -635,8 +718,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const allVisible: DmConversation[] = [];
     const primary: DmConversation[] = [];
     const requests: DmConversation[] = [];
-    let unreadTotal = 0;
-    let unansweredTotal = 0;
+    let primaryUnreadTotal = 0;
     const peers: { convId: string; profile: DmParticipantProfile; unread: number }[] = [];
 
     for (const c of conversations) {
@@ -652,8 +734,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       } else {
         primary.push(c);
         const unreadVal = c.unreadCounts?.[currentUser.uid] || 0;
-        if (unreadVal > 0) unreadTotal++;
-        if (matchesDmInboxFilter(c, currentUser.uid, 'unanswered')) unansweredTotal++;
+        if (unreadVal > 0) primaryUnreadTotal++;
         if (other && peers.length < 12) {
           peers.push({ convId: c.id, profile: other, unread: unreadVal });
         }
@@ -662,6 +743,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
     const base =
       inboxTab === 'requests' ? requests : inboxTab === 'all' ? allVisible : primary;
+    const filterCountBase = inboxTab === 'all' ? allVisible : primary;
+    let tabUnread = 0;
+    let tabUnanswered = 0;
+    for (const c of filterCountBase) {
+      if ((c.unreadCounts?.[currentUser.uid] || 0) > 0) tabUnread++;
+      if (matchesDmInboxFilter(c, currentUser.uid, 'unanswered')) tabUnanswered++;
+    }
+
     const byFilter =
       inboxTab === 'requests'
         ? base
@@ -684,8 +773,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       allCount: allVisible.length,
       primaryCount: primary.length,
       requestsCount: requests.length,
-      unreadCount: unreadTotal,
-      unansweredCount: unansweredTotal,
+      unreadCount: primaryUnreadTotal,
+      activeTabCount: filterCountBase.length,
+      activeTabUnreadCount: tabUnread,
+      activeTabUnansweredCount: tabUnanswered,
       recentPeers: peers,
       filteredConversations: filtered,
     };
@@ -722,13 +813,86 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     [searchMatches]
   );
 
+  const pinnedMessage = useMemo(() => {
+    const remotePinned = combinedMessages.find((m) => !m.unsent && m.pinnedAt);
+    if (remotePinned) return remotePinned;
+    if (!pinnedMsgId) return null;
+    return combinedMessages.find((m) => m.id === pinnedMsgId && !m.unsent) || null;
+  }, [combinedMessages, pinnedMsgId]);
+
   const handleSelectTheme = useCallback(
     (nextTheme: DmChatThemeId) => {
       if (!selectedConvId) return;
       setChatThemeId(nextTheme);
       saveChatThemeId(selectedConvId, nextTheme);
+      if (currentUser?.uid) {
+        const themeMap = loadAllChatThemeIds(conversations.map((c) => c.id));
+        themeMap[selectedConvId] = nextTheme;
+        void syncPrivateDmPreferences(currentUser.uid, { themes: themeMap }).then((status) => {
+          showToast(
+            status === 'synced'
+              ? 'Chat theme applied and synced.'
+              : 'Chat theme applied (saved on this device).'
+          );
+        });
+      } else {
+        showToast('Chat theme applied.');
+      }
     },
-    [selectedConvId]
+    [selectedConvId, currentUser?.uid, conversations, showToast]
+  );
+
+  const handleTogglePin = useCallback(
+    async (msg: DmMessage) => {
+      if (!selectedConvId || !currentUser?.uid || msg.unsent) return;
+      const isCurrentlyPinned = pinnedMessage?.id === msg.id;
+      const nextId = isCurrentlyPinned ? null : msg.id;
+      setPinnedMsgId(nextId);
+      savePinnedMessageId(selectedConvId, nextId);
+      setActiveActionMsgId(null);
+      const status = await togglePinDmMessage(selectedConvId, msg.id, currentUser.uid, !isCurrentlyPinned);
+      if (isCurrentlyPinned) {
+        showToast(status === 'synced' ? 'Message unpinned.' : 'Message unpinned on this device.');
+      } else {
+        showToast(
+          status === 'synced'
+            ? 'Message pinned for both participants.'
+            : 'Pinned on this device (rules update needed to share).'
+        );
+      }
+    },
+    [selectedConvId, currentUser?.uid, pinnedMessage?.id, showToast]
+  );
+
+  const handleForwardToConversation = useCallback(
+    async (targetConv: DmConversation) => {
+      if (!forwardingMsg || !currentUser?.uid) return;
+      const targetOther = getParticipantOtherThan(targetConv, currentUser.uid);
+      setForwardingToConvId(targetConv.id);
+      try {
+        await sendDmMessage({
+          conversation: targetConv,
+          senderId: currentUser.uid,
+          type: forwardingMsg.type,
+          text: forwardingMsg.text,
+          mediaUrl: forwardingMsg.mediaUrl,
+          mediaStoragePath: forwardingMsg.mediaStoragePath,
+          mediaMimeType: forwardingMsg.mediaMimeType,
+          mediaName: forwardingMsg.mediaName,
+          mediaSize: forwardingMsg.mediaSize,
+          sharedContent: forwardingMsg.sharedContent,
+          forwarded: true,
+        });
+        setForwardingMsg(null);
+        setForwardSearch('');
+        showToast(`Forwarded to ${targetOther?.name || 'chat'}.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not forward message.', 'error');
+      } finally {
+        setForwardingToConvId(null);
+      }
+    },
+    [forwardingMsg, currentUser?.uid, showToast]
   );
 
   const handleSelectDisappearing = useCallback(
@@ -929,8 +1093,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const handleDraftChange = (value: string) => {
     const capped = value.slice(0, DM_MAX_TEXT_LENGTH);
     setDraft(capped);
-    if (currentUser?.uid && selectedConvId) {
-      setDraftsByConv(saveDmDraft(currentUser.uid, selectedConvId, capped));
+    if (!editingMsg && currentUser?.uid && selectedConvId) {
+      const nextDrafts = saveDmDraft(currentUser.uid, selectedConvId, capped);
+      setDraftsByConv(nextDrafts);
+      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = window.setTimeout(() => {
+        void syncPrivateDmPreferences(currentUser.uid, { drafts: nextDrafts });
+      }, 1400);
     }
     if (composerRef.current) {
       composerRef.current.style.height = 'auto';
@@ -1095,9 +1264,31 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const handleSendText = async () => {
     const clean = draft.trim();
     if (!clean) return;
+    if (editingMsg && selectedConv && currentUser?.uid) {
+      const target = editingMsg;
+      setEditingMsg(null);
+      setDraft('');
+      if (composerRef.current) composerRef.current.style.height = 'auto';
+      try {
+        const res = await editDmMessage(selectedConv, target, currentUser.uid, clean);
+        if (res === 'synced') {
+          showToast('Message updated.');
+        } else {
+          showToast(
+            'Message editing requires deploying the proposed Firestore rule update.',
+            'error'
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not edit message.', 'error');
+      }
+      return;
+    }
     setDraft('');
     if (currentUser?.uid && selectedConvId) {
-      setDraftsByConv(clearDmDraft(currentUser.uid, selectedConvId));
+      const nextDrafts = clearDmDraft(currentUser.uid, selectedConvId);
+      setDraftsByConv(nextDrafts);
+      void syncPrivateDmPreferences(currentUser.uid, { drafts: nextDrafts });
     }
     if (composerRef.current) composerRef.current.style.height = 'auto';
     setShowEmojiPicker(false);
@@ -1105,22 +1296,20 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     await executeSend({ type: 'text', text: clean });
   };
 
-  const handleMediaSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file || !selectedConv || !currentUser?.uid) return;
-
+  const performMediaUpload = async (file: File) => {
+    if (!selectedConv || !currentUser?.uid) return;
     const validation = validateDmMediaFile(file);
     if (!validation.ok) {
       showToast(validation.error, 'error');
       return;
     }
-
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-      showToast('Photos & videos need internet to upload. Text messages queue automatically offline.', 'error');
+      const msg = 'Photos & videos need internet to upload.';
+      setFailedUpload({ file, kind: 'media', error: msg });
+      showToast(`${msg} Text messages queue automatically offline.`, 'error');
       return;
     }
-
+    setFailedUpload(null);
     setUploadProgress(0);
     try {
       const uploaded = await uploadDmMedia({
@@ -1140,10 +1329,70 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       setDraft('');
       setDraftsByConv(clearDmDraft(currentUser.uid, selectedConv.id));
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not upload attachment.', 'error');
+      const errMsg = err instanceof Error ? err.message : 'Could not upload attachment.';
+      setFailedUpload({ file, kind: 'media', error: errMsg });
+      showToast(errMsg, 'error');
     } finally {
       setUploadProgress(null);
     }
+  };
+
+  const performDocumentUpload = async (file: File) => {
+    if (!selectedConv || !currentUser?.uid) return;
+    const validation = validateDmDocumentFile(file);
+    if (!validation.ok) {
+      showToast(validation.error, 'error');
+      return;
+    }
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      const msg = 'Documents need internet to upload.';
+      setFailedUpload({ file, kind: 'document', error: msg });
+      showToast(msg, 'error');
+      return;
+    }
+    setFailedUpload(null);
+    setUploadProgress(0);
+    try {
+      const uploaded = await uploadDmDocument({
+        conversationId: selectedConv.id,
+        file,
+        onProgress: (pct) => setUploadProgress(pct),
+      });
+      await executeSend({
+        type: 'document',
+        text: draft.trim(),
+        mediaUrl: uploaded.downloadUrl,
+        mediaStoragePath: uploaded.storagePath,
+        mediaMimeType: uploaded.contentType,
+        mediaName: file.name,
+        mediaSize: file.size,
+      });
+      setDraft('');
+      setDraftsByConv(clearDmDraft(currentUser.uid, selectedConv.id));
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : 'Could not upload document.';
+      const errMsg = raw.toLowerCase().includes('unauthorized') || raw.toLowerCase().includes('permission')
+        ? 'Document uploads require enabling the proposed Firebase Storage & Firestore rules.'
+        : raw;
+      setFailedUpload({ file, kind: 'document', error: errMsg });
+      showToast(errMsg, 'error');
+    } finally {
+      setUploadProgress(null);
+    }
+  };
+
+  const handleMediaSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await performMediaUpload(file);
+  };
+
+  const handleDocumentSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await performDocumentUpload(file);
   };
 
   const handleCopyText = async (text: string) => {
@@ -1880,6 +2129,36 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 </div>
               )}
 
+              {/* Pinned Message Banner */}
+              {pinnedMessage && (
+                <div className="flex items-center gap-2 px-3 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] shrink-0">
+                  <Pin className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const node = msgRefsMap.current.get(pinnedMessage.id);
+                      node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }}
+                    className="flex-1 min-w-0 text-left cursor-pointer"
+                  >
+                    <div className="text-[11px] font-semibold text-[#155EEF] dark:text-[#00CFE8]">
+                      Pinned message
+                    </div>
+                    <div className="text-xs text-[var(--ink-medium)] truncate">
+                      {pinnedMessage.text || pinnedMessage.mediaName || pinnedMessage.sharedContent?.title || pinnedMessage.type}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePin(pinnedMessage)}
+                    aria-label="Unpin message"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
+                  >
+                    <PinOff className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* Message Request Banner */}
               {isIncomingRequest && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)] bg-[#155EEF]/8">
@@ -2159,15 +2438,26 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                   ) : (
                                     <>
                                       {msg.type === 'image' && msg.mediaUrl && (
-                                        <img
-                                          src={msg.mediaUrl}
-                                          alt={msg.mediaName || 'Shared photo'}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setLightboxMedia({ url: msg.mediaUrl!, kind: 'image' });
-                                          }}
-                                          className="max-h-72 w-full object-cover"
-                                        />
+                                        brokenImageIds.has(msg.id) ? (
+                                          <div className="flex items-center gap-2 px-3.5 py-4 text-xs opacity-80">
+                                            <ImageIcon className="h-4 w-4 shrink-0" />
+                                            <span>Image unavailable</span>
+                                          </div>
+                                        ) : (
+                                          <img
+                                            src={msg.mediaUrl}
+                                            alt={msg.mediaName || 'Shared photo'}
+                                            loading="lazy"
+                                            onError={() =>
+                                              setBrokenImageIds((prev) => new Set(prev).add(msg.id))
+                                            }
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setLightboxMedia({ url: msg.mediaUrl!, kind: 'image' });
+                                            }}
+                                            className="max-h-72 w-full object-cover"
+                                          />
+                                        )
                                       )}
 
                                       {msg.type === 'video' && msg.mediaUrl && (
@@ -2175,9 +2465,42 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                           src={msg.mediaUrl}
                                           controls
                                           playsInline
+                                          preload="metadata"
                                           onClick={(e) => e.stopPropagation()}
                                           className="max-h-72 w-full bg-black"
                                         />
+                                      )}
+
+                                      {msg.type === 'document' && msg.mediaUrl && (
+                                        <a
+                                          href={msg.mediaUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="flex items-center gap-2.5 px-3.5 py-2.5 min-w-[200px] hover:opacity-90"
+                                        >
+                                          <FileText className="h-5 w-5 shrink-0" />
+                                          <div className="min-w-0 flex-1">
+                                            <div className="text-xs font-semibold truncate">
+                                              {msg.mediaName || 'Document'}
+                                            </div>
+                                            {msg.mediaSize ? (
+                                              <div className="text-[10px] opacity-75">
+                                                {formatFileSize(msg.mediaSize)}
+                                              </div>
+                                            ) : null}
+                                          </div>
+                                        </a>
+                                      )}
+
+                                      {msg.type === 'audio' && msg.mediaUrl && (
+                                        <div
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="flex items-center gap-2 px-3 py-2 min-w-[220px]"
+                                        >
+                                          <Mic className="h-4 w-4 shrink-0" />
+                                          <audio src={msg.mediaUrl} controls className="h-8 flex-1 min-w-0" />
+                                        </div>
                                       )}
 
                                       {(msg.type === 'video_share' || msg.type === 'reel_share') &&
@@ -2314,6 +2637,48 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 >
                                   <Reply className="h-3.5 w-3.5" />
                                 </button>
+                                <button
+                                  type="button"
+                                  title="Forward"
+                                  onClick={() => {
+                                    setForwardingMsg(msg);
+                                    setForwardSearch('');
+                                    setActiveActionMsgId(null);
+                                  }}
+                                  className="rounded-lg p-1.5 hover:bg-[var(--card-hover)] cursor-pointer"
+                                >
+                                  <Forward className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={pinnedMessage?.id === msg.id ? 'Unpin' : 'Pin'}
+                                  onClick={() => void handleTogglePin(msg)}
+                                  className={`rounded-lg p-1.5 hover:bg-[var(--card-hover)] cursor-pointer ${
+                                    pinnedMessage?.id === msg.id ? 'text-[#155EEF] dark:text-[#00CFE8]' : ''
+                                  }`}
+                                >
+                                  {pinnedMessage?.id === msg.id ? (
+                                    <PinOff className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Pin className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                                {isMine && msg.type === 'text' && !msg.localStatus && (
+                                  <button
+                                    type="button"
+                                    title="Edit"
+                                    onClick={() => {
+                                      setEditingMsg(msg);
+                                      setReplyTarget(null);
+                                      setDraft(msg.text);
+                                      setActiveActionMsgId(null);
+                                      window.requestAnimationFrame(() => composerRef.current?.focus());
+                                    }}
+                                    className="rounded-lg p-1.5 hover:bg-[var(--card-hover)] cursor-pointer"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
                                 {msg.text && (
                                   <button
                                     type="button"
@@ -2392,7 +2757,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                               !isMine ? 'ml-9' : ''
                             }`}
                           >
-                            <span>{formatBubbleTime(msg.createdAt)}</span>
+                            <span title={formatExactTimestamp(msg.createdAt)}>
+                              {formatBubbleTime(msg.createdAt)}
+                              {msg.isEdited ? ' · Edited' : ''}
+                            </span>
                             {isMine && delivery === 'failed' && (
                               <button
                                 type="button"
@@ -2463,12 +2831,42 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               {uploadProgress !== null && (
                 <div className="px-4 py-2 border-t border-[var(--border-subtle)] bg-[var(--surface)] flex items-center gap-3 text-xs">
                   <Loader2 className="h-4 w-4 animate-spin text-[#155EEF]" />
-                  <span className="font-semibold">Uploading media ({uploadProgress}%)</span>
+                  <span className="font-semibold">Uploading attachment ({uploadProgress}%)</span>
                   <div className="flex-1 h-1.5 rounded-full bg-[var(--ink-faint)] overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-[#155EEF] to-[#00CFE8]"
+                      className="h-full bg-[#155EEF]"
                       style={{ width: `${uploadProgress}%` }}
                     />
+                  </div>
+                </div>
+              )}
+
+              {/* Retry failed upload banner */}
+              {failedUpload && uploadProgress === null && (
+                <div className="px-4 py-2 border-t border-rose-500/25 bg-rose-500/10 flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex-1 text-rose-600 dark:text-rose-300 truncate">
+                    <strong>{failedUpload.file.name}</strong>: {failedUpload.error}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        failedUpload.kind === 'document'
+                          ? void performDocumentUpload(failedUpload.file)
+                          : void performMediaUpload(failedUpload.file)
+                      }
+                      className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" /> Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFailedUpload(null)}
+                      aria-label="Dismiss upload error"
+                      className="p-1 text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
               )}
@@ -2493,6 +2891,33 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 </div>
               ) : (
                 <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 sm:px-4 py-2 space-y-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shrink-0">
+                  {/* Edit bar */}
+                  {editingMsg && (
+                    <div className="flex items-center justify-between gap-2 rounded-2xl bg-[#155EEF]/10 border border-[#155EEF]/25 px-3 py-1.5 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#155EEF] dark:text-[#00CFE8] flex items-center gap-1">
+                          <Pencil className="h-3 w-3" /> Editing message
+                        </div>
+                        <div className="text-[var(--ink-medium)] truncate">{editingMsg.text}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingMsg(null);
+                          setDraft(
+                            currentUser?.uid && selectedConvId
+                              ? loadAllDmDrafts(currentUser.uid)[selectedConvId] || ''
+                              : ''
+                          );
+                        }}
+                        aria-label="Cancel editing"
+                        className="text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+
                   {/* Reply bar */}
                   {replyTarget && (
                     <div className="flex items-center justify-between gap-2 rounded-2xl bg-[var(--surface)] px-3 py-1.5 text-xs">
@@ -2575,11 +3000,48 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   {/* Recorded voice note preview */}
                   {recordedVoiceUrl && !isRecording && (
                     <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 space-y-1.5">
+                      <audio
+                        ref={voiceAudioRef}
+                        src={recordedVoiceUrl}
+                        onPlay={() => setIsVoicePlaying(true)}
+                        onPause={() => setIsVoicePlaying(false)}
+                        onEnded={() => setIsVoicePlaying(false)}
+                        className="hidden"
+                      />
                       <div className="flex items-center gap-2">
-                        <audio src={recordedVoiceUrl} controls className="h-8 flex-1 min-w-0" />
-                        <span className="text-[11px] font-mono text-[var(--ink-medium)] shrink-0">
-                          {formatRecordingSeconds(recordedVoiceDuration)}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const audio = voiceAudioRef.current;
+                            if (!audio) return;
+                            if (isVoicePlaying) audio.pause();
+                            else {
+                              audio.playbackRate = voicePlaybackRate;
+                              void audio.play();
+                            }
+                          }}
+                          aria-label={isVoicePlaying ? 'Pause voice preview' : 'Play voice preview'}
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#155EEF] text-white cursor-pointer"
+                        >
+                          {isVoicePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 fill-current ml-0.5" />}
+                        </button>
+                        <div className="flex-1 min-w-0">
+                          <div className="text-xs font-semibold text-[var(--ink)]">Voice note preview</div>
+                          <div className="text-[10px] font-mono text-[var(--ink-medium)]">
+                            {formatRecordingSeconds(recordedVoiceDuration)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next: 1 | 1.5 | 2 = voicePlaybackRate === 1 ? 1.5 : voicePlaybackRate === 1.5 ? 2 : 1;
+                            setVoicePlaybackRate(next);
+                            if (voiceAudioRef.current) voiceAudioRef.current.playbackRate = next;
+                          }}
+                          className="rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-subtle)] px-2 py-1 text-[10px] font-bold text-[var(--ink)] cursor-pointer"
+                        >
+                          {voicePlaybackRate}x
+                        </button>
                         <button
                           type="button"
                           onClick={handleDiscardVoiceRecording}
@@ -2592,7 +3054,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                           type="button"
                           onClick={() => {
                             showToast(
-                              'Voice note preview ready, but cloud audio upload requires enabling audio rules in Firebase Storage.',
+                              'Storage allows audio (<= 10 MB), but sending in chat awaits enabling audio type in Firestore rules.',
                               'error'
                             );
                           }}
@@ -2603,7 +3065,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         </button>
                       </div>
                       <p className="text-[10px] text-[var(--ink-medium)]">
-                        Local preview only — voice message upload will activate once Firebase Storage allows audio files.
+                        Firebase Storage allows audio up to 10 MB; Firestore messages rules need the audio type added to deliver in chat.
                       </p>
                     </div>
                   )}
@@ -2621,6 +3083,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     accept="image/*,video/*"
                     capture="environment"
                     onChange={(e) => void handleMediaSelected(e)}
+                    className="hidden"
+                  />
+                  <input
+                    ref={docInputRef}
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,application/pdf,text/plain,text/csv"
+                    onChange={(e) => void handleDocumentSelected(e)}
                     className="hidden"
                   />
 
@@ -2769,6 +3238,17 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 >
                                   <Sparkles className="h-4 w-4 text-[#713BFF]" />
                                   <span className="font-semibold">Share VIO Reel</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setShowAttachMenu(false);
+                                    docInputRef.current?.click();
+                                  }}
+                                  className="flex w-full items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-[var(--card-hover)] cursor-pointer"
+                                >
+                                  <FileText className="h-4 w-4 text-emerald-500" />
+                                  <span className="font-semibold">Attach Document</span>
                                 </button>
                                 <button
                                   type="button"
@@ -3162,6 +3642,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               : undefined
           }
           onOpenImage={(url) => setLightboxMedia({ url, kind: 'image' })}
+          onOpenVideo={(url) => setLightboxMedia({ url, kind: 'video' })}
           onPlayVideo={onPlayVideo}
           onPlayReel={onPlayReel}
         />
@@ -3249,11 +3730,99 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           >
             <X className="h-5 w-5" />
           </button>
-          <SmartZoomImage
-            src={lightboxMedia.url}
-            alt="Full preview"
-            className="max-h-[88dvh] max-w-[94vw]"
-          />
+          {lightboxMedia.kind === 'video' ? (
+            <video
+              src={lightboxMedia.url}
+              controls
+              autoPlay
+              playsInline
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[88dvh] max-w-[94vw] rounded-xl bg-black"
+            />
+          ) : (
+            <SmartZoomImage
+              src={lightboxMedia.url}
+              alt="Full preview"
+              className="max-h-[88dvh] max-w-[94vw]"
+            />
+          )}
+        </div>
+      )}
+
+      {/* FORWARD MESSAGE MODAL */}
+      {forwardingMsg && (
+        <div
+          onClick={() => setForwardingMsg(null)}
+          className="fixed inset-0 z-[84] flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Forward message"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md max-h-[82dvh] rounded-t-3xl sm:rounded-2xl bg-[var(--surface-elevated)] border-t sm:border border-[var(--border-subtle)] flex flex-col overflow-hidden pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)]">
+              <h3 className="font-display text-[15px] font-bold text-[var(--ink)]">Forward message</h3>
+              <button
+                type="button"
+                onClick={() => setForwardingMsg(null)}
+                aria-label="Close forward modal"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)]">
+              <input
+                type="text"
+                autoFocus
+                value={forwardSearch}
+                onChange={(e) => setForwardSearch(e.target.value)}
+                placeholder="Search conversations..."
+                className="w-full h-9 rounded-xl bg-[var(--surface)] px-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none focus:ring-1 focus:ring-[#155EEF]/50"
+              />
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-subtle)]/50">
+              {conversations
+                .filter((c) => {
+                  if (c.hiddenFor?.includes(currentUser.uid)) return false;
+                  const other = getParticipantOtherThan(c, currentUser.uid);
+                  if (!other || blockedUserIds.has(other.uid)) return false;
+                  const q = forwardSearch.trim().toLowerCase();
+                  return !q || other.name.toLowerCase().includes(q) || other.handle.toLowerCase().includes(q);
+                })
+                .map((c) => {
+                  const other = getParticipantOtherThan(c, currentUser.uid)!;
+                  const sending = forwardingToConvId === c.id;
+                  return (
+                    <div key={c.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <img
+                          src={other.avatar || DEFAULT_AVATAR_URL}
+                          alt={other.name}
+                          className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)]"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-[var(--ink)] truncate">{other.name}</div>
+                          {other.handle && (
+                            <div className="text-xs text-[var(--ink-medium)] truncate">{other.handle}</div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(forwardingToConvId)}
+                        onClick={() => void handleForwardToConversation(c)}
+                        className="rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer shrink-0"
+                      >
+                        {sending ? 'Sending...' : 'Send'}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
         </div>
       )}
 
@@ -3293,19 +3862,19 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     id: 'all',
                     title: 'All chats',
                     desc: 'Show every conversation in this tab',
-                    count: primaryCount,
+                    count: activeTabCount,
                   },
                   {
                     id: 'unread',
                     title: 'Unread',
                     desc: 'Conversations with unread messages',
-                    count: unreadCount,
+                    count: activeTabUnreadCount,
                   },
                   {
                     id: 'unanswered',
                     title: 'Needs reply',
                     desc: 'Last message is waiting for your response',
-                    count: unansweredCount,
+                    count: activeTabUnansweredCount,
                   },
                 ] as const
               ).map((opt) => {
@@ -3380,11 +3949,40 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 maxLength={DM_LOCAL_NOTE_MAX_LENGTH}
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value.slice(0, DM_LOCAL_NOTE_MAX_LENGTH))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const next = saveLocalDmNote(currentUser.uid, noteInput);
+                    setLocalNote(next);
+                    setNoteModalOpen(false);
+                    void syncPrivateDmPreferences(currentUser.uid, { note: next }).then((status) => {
+                      showToast(
+                        next
+                          ? status === 'synced'
+                            ? 'Note saved and synced.'
+                            : 'Note saved on this device.'
+                          : 'Note cleared.'
+                      );
+                    });
+                  }
+                }}
                 placeholder="Share a quick thought..."
                 className="w-full rounded-xl bg-[var(--surface)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:border-[#155EEF] focus:outline-none"
               />
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {DM_NOTE_QUICK_CHIPS.map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    onClick={() => setNoteInput(chip.slice(0, DM_LOCAL_NOTE_MAX_LENGTH))}
+                    className="rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
               <div className="flex items-center justify-between text-[11px] text-[var(--ink-medium)]">
-                <span>Saved on this device only (clears in 24h).</span>
+                <span>Clears in 24h · saved on this device until cloud sync rules deploy.</span>
                 <span>
                   {noteInput.length}/{DM_LOCAL_NOTE_MAX_LENGTH}
                 </span>
@@ -3398,6 +3996,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     const next = saveLocalDmNote(currentUser.uid, '');
                     setLocalNote(next);
                     setNoteModalOpen(false);
+                    void syncPrivateDmPreferences(currentUser.uid, { note: null });
                     showToast('Note cleared.');
                   }}
                   className="text-xs font-semibold text-rose-500 hover:underline cursor-pointer"
@@ -3421,7 +4020,15 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     const next = saveLocalDmNote(currentUser.uid, noteInput);
                     setLocalNote(next);
                     setNoteModalOpen(false);
-                    showToast(next ? 'Note saved on this device.' : 'Note cleared.');
+                    void syncPrivateDmPreferences(currentUser.uid, { note: next }).then((status) => {
+                      showToast(
+                        next
+                          ? status === 'synced'
+                            ? 'Note saved and synced.'
+                            : 'Note saved on this device.'
+                          : 'Note cleared.'
+                      );
+                    });
                   }}
                   className="rounded-lg bg-[#155EEF] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#1049C6] cursor-pointer"
                 >

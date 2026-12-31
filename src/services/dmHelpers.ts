@@ -1,6 +1,10 @@
 import {
+  DM_ALLOWED_AUDIO_TYPES,
+  DM_ALLOWED_DOCUMENT_TYPES,
   DM_ALLOWED_IMAGE_TYPES,
   DM_ALLOWED_VIDEO_TYPES,
+  DM_MAX_AUDIO_BYTES,
+  DM_MAX_DOCUMENT_BYTES,
   DM_MAX_IMAGE_BYTES,
   DM_MAX_TEXT_LENGTH,
   DM_MAX_VIDEO_BYTES,
@@ -77,6 +81,73 @@ export function validateDmMediaFile(
   }
 
   return { ok: true, kind: isImage ? 'image' : 'video', contentType: resolvedMime };
+}
+
+/**
+ * Validates uploaded DM voice/audio file matching Firebase Storage rules (<= 10 MB).
+ */
+export function validateDmAudioFile(
+  file: Pick<File, 'name' | 'type' | 'size'>
+): { ok: true; kind: 'audio'; contentType: string } | { ok: false; error: string } {
+  const mime = (file.type || '').toLowerCase().split(';')[0].trim();
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  let resolvedMime = mime;
+  if (!resolvedMime) {
+    if (ext === 'webm') resolvedMime = 'audio/webm';
+    else if (ext === 'm4a' || ext === 'mp4') resolvedMime = 'audio/mp4';
+    else if (ext === 'mp3') resolvedMime = 'audio/mpeg';
+    else if (ext === 'ogg') resolvedMime = 'audio/ogg';
+    else if (ext === 'wav') resolvedMime = 'audio/wav';
+  }
+  if (!(DM_ALLOWED_AUDIO_TYPES as readonly string[]).includes(resolvedMime)) {
+    return { ok: false, error: 'Unsupported audio format. Use WebM, MP4/M4A, MP3, OGG, or WAV.' };
+  }
+  if (file.size <= 0) return { ok: false, error: 'Audio recording is empty.' };
+  if (file.size > DM_MAX_AUDIO_BYTES) {
+    return { ok: false, error: 'Voice note exceeds the 10 MB limit.' };
+  }
+  return { ok: true, kind: 'audio', contentType: resolvedMime };
+}
+
+/**
+ * Validates uploaded DM document attachment (strict allowlist; blocks HTML/SVG/JS/executables).
+ */
+export function validateDmDocumentFile(
+  file: Pick<File, 'name' | 'type' | 'size'>
+): { ok: true; kind: 'document'; contentType: string } | { ok: false; error: string } {
+  const mime = (file.type || '').toLowerCase().trim();
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  const blockedExts = new Set(['exe', 'bat', 'sh', 'js', 'mjs', 'cjs', 'html', 'htm', 'svg', 'php', 'apk', 'zip', 'rar']);
+  if (blockedExts.has(ext)) {
+    return { ok: false, error: 'For your safety, executable, archive, HTML, and script files are blocked.' };
+  }
+  let resolvedMime = mime;
+  if (!resolvedMime) {
+    if (ext === 'pdf') resolvedMime = 'application/pdf';
+    else if (ext === 'txt') resolvedMime = 'text/plain';
+    else if (ext === 'csv') resolvedMime = 'text/csv';
+    else if (ext === 'doc') resolvedMime = 'application/msword';
+    else if (ext === 'docx') resolvedMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    else if (ext === 'xls') resolvedMime = 'application/vnd.ms-excel';
+    else if (ext === 'xlsx') resolvedMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    else if (ext === 'ppt') resolvedMime = 'application/vnd.ms-powerpoint';
+    else if (ext === 'pptx') resolvedMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
+  if (!(DM_ALLOWED_DOCUMENT_TYPES as readonly string[]).includes(resolvedMime)) {
+    return { ok: false, error: 'Unsupported document. Share PDF, TXT, CSV, Word, Excel, or PowerPoint files.' };
+  }
+  if (file.size <= 0) return { ok: false, error: 'Selected document is empty.' };
+  if (file.size > DM_MAX_DOCUMENT_BYTES) {
+    return { ok: false, error: 'Document exceeds the 15 MB limit.' };
+  }
+  return { ok: true, kind: 'document', contentType: resolvedMime };
+}
+
+export function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**
@@ -218,6 +289,8 @@ export function formatMessagePreview(type: DmMessageType | 'unsent' | 'none', te
   if (type === 'unsent') return 'Message unsent';
   if (type === 'image') return snippet ? `📷 ${snippet}` : '📷 Photo';
   if (type === 'video') return snippet ? `🎬 ${snippet}` : '🎬 Video';
+  if (type === 'audio') return snippet ? `🎤 ${snippet}` : '🎤 Voice message';
+  if (type === 'document') return snippet ? `📎 ${snippet}` : '📎 Document';
   if (type === 'video_share') return snippet ? `▶️ ${snippet}` : '▶️ Shared a video';
   if (type === 'reel_share') return snippet ? `✨ ${snippet}` : '✨ Shared a Reel';
   return snippet;

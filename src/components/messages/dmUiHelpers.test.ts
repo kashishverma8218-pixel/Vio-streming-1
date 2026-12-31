@@ -7,6 +7,7 @@ import {
   extractSharedLinksFromMessages,
   formatCallCardMeta,
   formatDateSeparator,
+  formatExactTimestamp,
   formatRecordingSeconds,
   getDmChatTheme,
   getShortDisplayName,
@@ -14,9 +15,12 @@ import {
   loadAllDmDrafts,
   loadDmDraft,
   loadLocalDmNote,
+  loadPinnedMessageId,
   matchesDmInboxFilter,
+  mergeStringRecord,
   saveDmDraft,
   saveLocalDmNote,
+  savePinnedMessageId,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
 import { DmMessage } from '../../types/messages';
@@ -173,5 +177,23 @@ assert.equal(matchesDmInboxFilter({ unreadCounts: {} }, 'a', 'unanswered'), fals
 assert.equal(getShortDisplayName('Rahul Sharma'), 'Rahul');
 assert.equal(getShortDisplayName('Superlongusername', 10), 'Superlong…');
 assert.equal(getShortDisplayName(''), 'User');
+
+// 11. Pinned messages, string record merge & exact timestamps
+memStore.clear();
+assert.equal(loadPinnedMessageId('dm_1'), null);
+savePinnedMessageId('dm_1', 'msg_99');
+assert.equal(loadPinnedMessageId('dm_1'), 'msg_99');
+savePinnedMessageId('dm_1', null);
+assert.equal(loadPinnedMessageId('dm_1'), null);
+
+assert.deepEqual(
+  mergeStringRecord({ a: 'localA', b: 'localB' }, { b: 'remoteB', c: 'remoteC' }, false),
+  { a: 'localA', b: 'localB', c: 'remoteC' }
+);
+assert.deepEqual(
+  mergeStringRecord({ a: 'localA', b: 'localB' }, { b: 'remoteB', c: 'remoteC' }, true),
+  { a: 'localA', b: 'remoteB', c: 'remoteC' }
+);
+assert.ok(formatExactTimestamp(baseTime).length > 5);
 
 console.log('dmUiHelpers.test.ts: ALL PASSED');

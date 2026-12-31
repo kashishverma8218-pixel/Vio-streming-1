@@ -38,6 +38,8 @@ import {
   getDirectConversationId,
   getDmBlockDocId,
   sanitizeDmText,
+  validateDmAudioFile,
+  validateDmDocumentFile,
   validateDmMediaFile,
 } from './dmHelpers';
 import { Channel } from '../types/video';
@@ -50,6 +52,7 @@ export {
   defaultDmRateLimiter,
   deriveMessageDeliveryState,
   DmRateLimiter,
+  formatFileSize,
   formatMessagePreview,
   formatPresenceLabel,
   formatRelativeMessageTime,
@@ -59,6 +62,8 @@ export {
   isOtherUserTyping,
   isValidDmId,
   sanitizeDmText,
+  validateDmAudioFile,
+  validateDmDocumentFile,
   validateDmMediaFile,
 } from './dmHelpers';
 
@@ -455,8 +460,10 @@ export async function sendDmMessage(params: {
   mediaMimeType?: string;
   mediaName?: string;
   mediaSize?: number;
+  audioDurationSec?: number;
   sharedContent?: DmSharedContent;
   replyTo?: DmReplyPreview;
+  forwarded?: boolean;
   clientId?: string;
 }): Promise<DmMessage> {
   if (!auth.currentUser?.uid || auth.currentUser.uid !== params.senderId) {
@@ -483,7 +490,7 @@ export async function sendDmMessage(params: {
   const safeClientId = params.clientId?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   const messageId = safeClientId ? `msg_${safeClientId}` : `msg_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
-  const message: DmMessage = {
+  const baseMessage: DmMessage = {
     id: messageId,
     conversationId: params.conversation.id,
     senderId: params.senderId,
@@ -504,6 +511,14 @@ export async function sendDmMessage(params: {
     createdAt: now,
     updatedAt: now,
   };
+
+  // Deployed firestore.rules (`isValidDmMessageCreate`) uses strict `hasOnly(...)` without
+  // `forwarded` or `audioDurationSec`. Only attach those extra fields for `audio` (which itself
+  // awaits rules rollout) so live Forward / text / media writes always succeed immediately.
+  const message: DmMessage =
+    params.type === 'audio' && params.audioDurationSec
+      ? { ...baseMessage, audioDurationSec: Math.round(params.audioDurationSec) }
+      : baseMessage;
 
   const convRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, params.conversation.id);
   const msgRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, params.conversation.id, DM_COLLECTIONS.MESSAGES, messageId);
@@ -685,6 +700,163 @@ export async function unsendDmMessage(conversation: DmConversation, message: DmM
   }
 }
 
+/**
+ * Edits the text of a message sent by the authenticated user.
+ * Note: requires the proposed Firestore rules update allowing sender text edits (`isEdited`, `editedAt`).
+ */
+export async function editDmMessage(
+  conversation: DmConversation,
+  message: DmMessage,
+  uid: string,
+  newText: string
+): Promise<'synced' | 'rules_required'> {
+  if (!auth.currentUser?.uid || auth.currentUser.uid !== uid || message.senderId !== uid) {
+    throw new Error('Only the sender can edit this message.');
+  }
+  const cleanText = sanitizeDmText(newText);
+  if (!cleanText) {
+    throw new Error('Edited message cannot be empty.');
+  }
+  const msgRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, conversation.id, DM_COLLECTIONS.MESSAGES, message.id);
+  const now = Date.now();
+  try {
+    const batch = writeBatch(db);
+    batch.update(msgRef, {
+      text: cleanText,
+      isEdited: true,
+      editedAt: now,
+      updatedAt: now,
+    });
+    if (conversation.lastMessageId === message.id) {
+      batch.update(doc(db, DM_COLLECTIONS.CONVERSATIONS, conversation.id), {
+        lastMessageText: formatMessagePreview(message.type, cleanText),
+        updatedAt: now,
+      });
+    }
+    await batch.commit();
+    return 'synced';
+  } catch (error) {
+    const code = String((error as { code?: unknown } | null)?.code || '').toLowerCase();
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (code.includes('permission-denied') || msg.includes('insufficient permissions')) {
+      return 'rules_required';
+    }
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `${DM_COLLECTIONS.CONVERSATIONS}/${conversation.id}/${DM_COLLECTIONS.MESSAGES}/${message.id}`
+    );
+    return 'rules_required';
+  }
+}
+
+/**
+ * Attempts to persist a pinned message flag to Firestore; returns `'local_only'`
+ * gracefully if deployed rules do not yet allow pin fields.
+ */
+export async function togglePinDmMessage(
+  conversationId: string,
+  messageId: string,
+  uid: string,
+  pin: boolean
+): Promise<'synced' | 'local_only'> {
+  if (!auth.currentUser?.uid || auth.currentUser.uid !== uid) return 'local_only';
+  const msgRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, conversationId, DM_COLLECTIONS.MESSAGES, messageId);
+  try {
+    if (pin) {
+      await updateDoc(msgRef, { pinnedAt: Date.now(), pinnedBy: uid, updatedAt: Date.now() });
+    } else {
+      await updateDoc(msgRef, { pinnedAt: deleteField(), pinnedBy: deleteField(), updatedAt: Date.now() });
+    }
+    return 'synced';
+  } catch {
+    return 'local_only';
+  }
+}
+
+/**
+ * Uploads a validated voice note (audio) to Firebase Storage (`dmMedia/{conversationId}/{uid}/`).
+ * Storage rules already permit audio/(webm|mp4|mpeg|ogg|wav) <= 10 MB.
+ */
+export async function uploadDmAudioNote(params: {
+  conversationId: string;
+  file: File;
+  onProgress?: (pct: number) => void;
+}): Promise<{ downloadUrl: string; storagePath: string; contentType: string }> {
+  const user = auth.currentUser;
+  if (!user?.uid) throw new Error('Please sign in to upload voice notes.');
+  const validation = validateDmAudioFile(params.file);
+  if (!validation.ok) throw new Error(validation.error);
+
+  const cleanName = `${Date.now()}_voice_${params.file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`.slice(0, 120);
+  const storagePath = `dmMedia/${params.conversationId}/${user.uid}/${cleanName}`;
+  const storageRef = ref(storage, storagePath);
+
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, params.file, {
+      contentType: validation.contentType,
+      customMetadata: { senderId: user.uid, conversationId: params.conversationId, kind: 'audio' },
+    });
+    task.on(
+      'state_changed',
+      (snap) => {
+        const pct = snap.totalBytes > 0 ? Math.round((snap.bytesTransferred / snap.totalBytes) * 100) : 0;
+        params.onProgress?.(pct);
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const downloadUrl = await getDownloadURL(task.snapshot.ref);
+          resolve({ downloadUrl, storagePath, contentType: validation.contentType });
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+/**
+ * Uploads a validated document attachment (requires proposed storage.rules document MIME allowance).
+ */
+export async function uploadDmDocument(params: {
+  conversationId: string;
+  file: File;
+  onProgress?: (pct: number) => void;
+}): Promise<{ downloadUrl: string; storagePath: string; contentType: string }> {
+  const user = auth.currentUser;
+  if (!user?.uid) throw new Error('Please sign in to upload documents.');
+  const validation = validateDmDocumentFile(params.file);
+  if (!validation.ok) throw new Error(validation.error);
+
+  const cleanName = `${Date.now()}_doc_${params.file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`.slice(0, 120);
+  const storagePath = `dmMedia/${params.conversationId}/${user.uid}/${cleanName}`;
+  const storageRef = ref(storage, storagePath);
+
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, params.file, {
+      contentType: validation.contentType,
+      customMetadata: { senderId: user.uid, conversationId: params.conversationId, kind: 'document' },
+    });
+    task.on(
+      'state_changed',
+      (snap) => {
+        const pct = snap.totalBytes > 0 ? Math.round((snap.bytesTransferred / snap.totalBytes) * 100) : 0;
+        params.onProgress?.(pct);
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const downloadUrl = await getDownloadURL(task.snapshot.ref);
+          resolve({ downloadUrl, storagePath, contentType: validation.contentType });
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
 export async function toggleMuteConversation(
   conversationId: string,
   uid: string,
@@ -774,6 +946,62 @@ export async function syncRestrictedUsers(
       OperationType.WRITE,
       `${DM_COLLECTIONS.PRESENCE}/${uid}/private/settings`
     );
+  }
+}
+
+export interface PrivateDmPreferencesPayload {
+  drafts?: Record<string, string>;
+  themes?: Record<string, string>;
+  note?: { text: string; updatedAt: number } | null;
+  updatedAt?: number;
+}
+
+/**
+ * Subscribes to owner-only synced DM preferences (drafts, themes, note).
+ * Safe no-op fallback if deployed Firestore rules haven't added `private/preferences` yet.
+ */
+export function subscribePrivateDmPreferences(
+  uid: string,
+  onData: (prefs: PrivateDmPreferencesPayload) => void
+): Unsubscribe {
+  const refDoc = doc(db, DM_COLLECTIONS.PRESENCE, uid, 'private', 'preferences');
+  return onSnapshot(
+    refDoc,
+    (snap) => {
+      if (!snap.exists()) return;
+      onData(snap.data() as PrivateDmPreferencesPayload);
+    },
+    () => {
+      // Deployed rules do not yet allow `private/preferences`; keep local cache seamlessly
+    }
+  );
+}
+
+/**
+ * Saves owner-only DM preferences (drafts, themes, note) to Firestore when rules allow.
+ * Returns `'synced'` on cloud success or `'local_only'` if blocked by pending rules update.
+ */
+export async function syncPrivateDmPreferences(
+  uid: string,
+  patch: PrivateDmPreferencesPayload
+): Promise<'synced' | 'local_only'> {
+  if (!auth.currentUser?.uid || auth.currentUser.uid !== uid) return 'local_only';
+  const refDoc = doc(db, DM_COLLECTIONS.PRESENCE, uid, 'private', 'preferences');
+  try {
+    await setDoc(
+      refDoc,
+      {
+        uid,
+        ...(patch.drafts ? { drafts: patch.drafts } : {}),
+        ...(patch.themes ? { themes: patch.themes } : {}),
+        ...(patch.note !== undefined ? { note: patch.note } : {}),
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+    return 'synced';
+  } catch {
+    return 'local_only';
   }
 }
 

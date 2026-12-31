@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -57,6 +57,7 @@ interface DmChatInfoDrawerProps {
   onRequestDeleteConversation: () => void;
   onStartCall?: (mode: CallMode) => void;
   onOpenImage: (url: string) => void;
+  onOpenVideo: (url: string) => void;
   onPlayVideo: (videoId: string) => void;
   onPlayReel: (reelId: string) => void;
 }
@@ -86,6 +87,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   onRequestDeleteConversation,
   onStartCall,
   onOpenImage,
+  onOpenVideo,
   onPlayVideo,
   onPlayReel,
 }) => {
@@ -94,6 +96,10 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   const [showDisappearing, setShowDisappearing] = useState(false);
   const [pendingDisappearing, setPendingDisappearing] = useState<'24h' | '7d' | null>(null);
   const [showGroupNotice, setShowGroupNotice] = useState(false);
+
+  useEffect(() => {
+    setPreviewThemeId(themeId);
+  }, [themeId, open]);
 
   if (!open) return null;
 
@@ -367,7 +373,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                   {/* Apply / Cancel */}
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <span className="text-[11px] text-[var(--ink-medium)]">
-                      Saved on this device only.
+                      Applies immediately · cloud sync activates after rules update.
                     </span>
                     <div className="flex items-center gap-2">
                       <button
@@ -563,6 +569,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
             <DmSharedMediaPanel
               messages={messages}
               onOpenImage={onOpenImage}
+              onOpenVideo={onOpenVideo}
               onPlayVideo={(id) => {
                 onClose();
                 onPlayVideo(id);

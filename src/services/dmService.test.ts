@@ -12,10 +12,15 @@ import {
   isOtherUserTyping,
   isValidDmId,
   sanitizeDmText,
+  validateDmAudioFile,
+  validateDmDocumentFile,
   validateDmMediaFile,
+  formatFileSize,
 } from './dmHelpers';
 import { DmConversation, DmMessage, DmPresenceSettings } from '../types/messages';
 import {
+  DM_MAX_AUDIO_BYTES,
+  DM_MAX_DOCUMENT_BYTES,
   DM_MAX_IMAGE_BYTES,
   DM_MAX_TEXT_LENGTH,
   DM_MAX_VIDEO_BYTES,
@@ -216,5 +221,52 @@ assert.equal(defaults.allowGroupInvites, 'everyone');
 assert.equal('restrictedUserIds' in defaults, false, 'Restricted list must not live in public-to-signed-in presence doc');
 assert.ok(formatMessagePreview('image', 'x'.repeat(500)).length <= 140, 'Preview must stay well below Firestore 200-char limit');
 assert.ok(formatMessagePreview('video_share', 'y'.repeat(500)).length <= 140, 'Share preview must stay well below Firestore 200-char limit');
+
+// 12. Audio & Document validation, file size formatting, and previews
+assert.deepEqual(
+  validateDmAudioFile({ name: 'voice.webm', type: 'audio/webm', size: 120_000 }),
+  { ok: true, kind: 'audio', contentType: 'audio/webm' }
+);
+assert.equal(
+  validateDmAudioFile({ name: 'huge.webm', type: 'audio/webm', size: DM_MAX_AUDIO_BYTES + 1 }).ok,
+  false
+);
+assert.equal(
+  validateDmAudioFile({ name: 'empty.mp3', type: 'audio/mpeg', size: 0 }).ok,
+  false
+);
+assert.deepEqual(
+  validateDmDocumentFile({ name: 'notes.pdf', type: 'application/pdf', size: 50_000 }),
+  { ok: true, kind: 'document', contentType: 'application/pdf' }
+);
+assert.deepEqual(
+  validateDmDocumentFile({ name: 'sheet.csv', type: '', size: 4_096 }),
+  { ok: true, kind: 'document', contentType: 'text/csv' }
+);
+assert.equal(
+  validateDmDocumentFile({ name: 'virus.exe', type: 'application/octet-stream', size: 1000 }).ok,
+  false
+);
+assert.equal(
+  validateDmDocumentFile({ name: 'page.html', type: 'text/html', size: 1000 }).ok,
+  false
+);
+assert.equal(
+  validateDmDocumentFile({ name: 'vector.svg', type: 'image/svg+xml', size: 1000 }).ok,
+  false
+);
+assert.equal(
+  validateDmDocumentFile({ name: 'script.js', type: 'application/javascript', size: 1000 }).ok,
+  false
+);
+assert.equal(
+  validateDmDocumentFile({ name: 'big.pdf', type: 'application/pdf', size: DM_MAX_DOCUMENT_BYTES + 1 }).ok,
+  false
+);
+assert.equal(formatFileSize(512), '512 B');
+assert.equal(formatFileSize(2048), '2.0 KB');
+assert.equal(formatFileSize(2 * 1024 * 1024), '2.0 MB');
+assert.equal(formatMessagePreview('audio', ''), '🎤 Voice message');
+assert.equal(formatMessagePreview('document', 'report.pdf'), '📎 report.pdf');
 
 console.log('All dmService unit tests passed.');

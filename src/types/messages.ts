@@ -1,4 +1,4 @@
-export type DmMessageType = 'text' | 'image' | 'video' | 'video_share' | 'reel_share';
+export type DmMessageType = 'text' | 'image' | 'video' | 'video_share' | 'reel_share' | 'audio' | 'document';
 
 export type DmConversationStatus = 'active' | 'request';
 
@@ -46,11 +46,18 @@ export interface DmMessage {
   mediaMimeType?: string;
   mediaName?: string;
   mediaSize?: number;
+  audioDurationSec?: number;
   sharedContent?: DmSharedContent;
   replyTo?: DmReplyPreview;
   reactions: Record<string, string>; // uid -> emoji
   deletedFor: string[];
   unsent: boolean;
+  isEdited?: boolean;
+  editedAt?: number;
+  forwarded?: boolean;
+  pinnedAt?: number;
+  pinnedBy?: string;
+  expiresAt?: number;
   clientId?: string;
   createdAt: number;
   updatedAt: number;
@@ -125,10 +132,24 @@ export interface DmIncomingNotification {
 }
 
 export const DM_MAX_TEXT_LENGTH = 2000;
-export const DM_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
-export const DM_MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
+export const DM_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB (matches storage.rules)
+export const DM_MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB (matches storage.rules)
+export const DM_MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB (matches storage.rules)
+export const DM_MAX_DOCUMENT_BYTES = 15 * 1024 * 1024; // 15 MB (pending storage.rules update)
 export const DM_ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'] as const;
 export const DM_ALLOWED_VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/webm', 'video/x-m4v'] as const;
+export const DM_ALLOWED_AUDIO_TYPES = ['audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav'] as const;
+export const DM_ALLOWED_DOCUMENT_TYPES = [
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+] as const;
 export const DM_TYPING_ACTIVE_WINDOW_MS = 6000;
 export const DM_ONLINE_WINDOW_MS = 2 * 60 * 1000;
 export const DM_QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'] as const;

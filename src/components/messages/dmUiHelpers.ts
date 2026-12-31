@@ -344,6 +344,79 @@ export function getShortDisplayName(name: string, maxLen = 12): string {
   return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
 }
 
+export const DM_NOTE_QUICK_CHIPS: readonly string[] = [
+  '🎬 Editing',
+  '🎧 Chilling',
+  '🔥 New drop',
+  '☕ Break',
+  '💬 Free to chat',
+  '🚀 Working',
+];
+
+const PINNED_STORAGE_PREFIX = 'vio_dm_pinned_';
+
+export function loadPinnedMessageId(conversationId: string): string | null {
+  if (!conversationId) return null;
+  try {
+    const val = localStorage.getItem(`${PINNED_STORAGE_PREFIX}${conversationId}`);
+    return val && val.trim().length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePinnedMessageId(conversationId: string, messageId: string | null): void {
+  if (!conversationId) return;
+  try {
+    if (!messageId) {
+      localStorage.removeItem(`${PINNED_STORAGE_PREFIX}${conversationId}`);
+    } else {
+      localStorage.setItem(`${PINNED_STORAGE_PREFIX}${conversationId}`, messageId);
+    }
+  } catch {
+    // storage unavailable
+  }
+}
+
+export function loadAllChatThemeIds(conversationIds: string[]): Record<string, DmChatThemeId> {
+  const map: Record<string, DmChatThemeId> = {};
+  for (const id of conversationIds) {
+    const loaded = loadChatThemeId(id);
+    if (loaded !== 'vio_classic') map[id] = loaded;
+  }
+  return map;
+}
+
+/**
+ * Conflict-safe shallow merge for draft/theme maps favoring non-empty remote values
+ * when the local device doesn't have a newer active edit.
+ */
+export function mergeStringRecord(
+  localMap: Record<string, string>,
+  remoteMap: Record<string, string> | undefined,
+  preferRemote = true
+): Record<string, string> {
+  if (!remoteMap || typeof remoteMap !== 'object') return { ...localMap };
+  if (preferRemote) {
+    return { ...localMap, ...remoteMap };
+  }
+  return { ...remoteMap, ...localMap };
+}
+
+export function formatExactTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 function startOfLocalDay(ts: number): number {
   const d = new Date(ts);
   d.setHours(0, 0, 0, 0);
