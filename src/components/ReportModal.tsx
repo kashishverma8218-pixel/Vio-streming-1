@@ -10,6 +10,7 @@ export interface ReportModalProps {
   targetType: 'video' | 'reel' | 'comment';
   targetTitle?: string;
   mode?: 'report' | 'feedback';
+  onSubmitted?: () => void;
 }
 
 const REPORT_REASONS = [
@@ -29,6 +30,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   targetType,
   targetTitle,
   mode = 'report',
+  onSubmitted,
 }) => {
   const { currentUser } = useAuth();
   const [selectedReason, setSelectedReason] = useState(
@@ -77,6 +79,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
         details.trim()
       );
       setSubmittedMode(storageTarget);
+      onSubmitted?.();
       setTimeout(() => {
         onClose();
       }, 1400);

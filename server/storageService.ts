@@ -50,7 +50,7 @@ export async function checkBucketHealth(): Promise<BucketHealthStatus> {
     const rawMsg = err?.message || 'Failed to access Google Cloud Storage bucket.';
     const friendlyError =
       errorCode === 404
-        ? `Cloud Storage bucket "${serverConfig.gcsBucketName}" has not been created or enabled in Firebase Console yet. Direct video uploads require an active Storage bucket, or you can publish via HTTPS Stream URL.`
+        ? `Cloud Storage bucket "${serverConfig.gcsBucketName}" has not been created or enabled in Firebase Console yet. Save to Local Vault (offline), publish via HTTPS Stream URL, or enable Firebase Storage / Cloudflare R2.`
         : errorCode === 403
         ? `Cloud Storage bucket "${serverConfig.gcsBucketName}" denied access for the backend service account.`
         : errorCode === 400
@@ -259,7 +259,7 @@ export async function createAuthorizedResumableUpload(
     if (gcpCode === 404) {
       throw Object.assign(
         new Error(
-          `Cloud Storage bucket "${serverConfig.gcsBucketName}" has not been created or enabled in Firebase Console yet. Direct file uploads require an active Storage bucket, or you can publish via HTTPS Stream URL.`
+          `Cloud Storage bucket "${serverConfig.gcsBucketName}" has not been created or enabled in Firebase Console yet. Save to Local Vault (offline), publish via HTTPS Stream URL, or enable Firebase Storage / Cloudflare R2.`
         ),
         { statusCode: 503, code: 'GCS_BUCKET_NOT_FOUND' }
       );

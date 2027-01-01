@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { MoreVertical, Clock, Share2, Copy, Check, CheckCircle2, ListPlus, Trash2, Download, Loader2, Play } from 'lucide-react';
+import { MoreVertical, Clock, Share2, Copy, Check, CheckCircle2, ListPlus, Trash2, Download, Loader2, Play, ThumbsUp, ThumbsDown, EyeOff, Ban, Flag } from 'lucide-react';
 import { VideoItem, Channel, PlaylistItem } from '../types/video';
 import { formatTime } from '../utils/formatTime';
 import { ShareModal } from './ShareModal';
@@ -17,6 +17,12 @@ interface VideoCardProps {
   onAddToPlaylist?: (playlistId: string, videoId: string) => void;
   onCreatePlaylist?: (title: string, initialVideoId?: string) => void;
   onRemoveFromHistory?: (videoId: string) => void;
+  onNotInterested?: (video: VideoItem) => void;
+  onShowLessLikeThis?: (video: VideoItem) => void;
+  onShowMoreLikeThis?: (video: VideoItem) => void;
+  onHideCreator?: (channelId: string) => void;
+  onBlockCreator?: (channelId: string) => void;
+  onReportVideo?: (video: VideoItem) => void;
   edgeToEdgeMobile?: boolean;
 }
 
@@ -56,6 +62,12 @@ export const VideoCard: React.FC<VideoCardProps> = ({
   onAddToPlaylist,
   onCreatePlaylist,
   onRemoveFromHistory,
+  onNotInterested,
+  onShowLessLikeThis,
+  onShowMoreLikeThis,
+  onHideCreator,
+  onBlockCreator,
+  onReportVideo,
   edgeToEdgeMobile = false,
 }) => {
   const { formatViewsLocalized, formatRelativeTime } = useLanguage();
@@ -467,6 +479,89 @@ export const VideoCard: React.FC<VideoCardProps> = ({
                   <Trash2 className="h-4 w-4" />
                   <span>Remove from history</span>
                 </button>
+              )}
+
+              {(onShowMoreLikeThis || onNotInterested || onShowLessLikeThis || onHideCreator || onBlockCreator || onReportVideo) && (
+                <div className="border-t border-[var(--ink-faint)] mt-1 pt-1 space-y-0.5">
+                  {onShowMoreLikeThis && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onShowMoreLikeThis(video);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--ink)]/90 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    >
+                      <ThumbsUp className="h-4 w-4 text-emerald-500" />
+                      <span>Show more like this</span>
+                    </button>
+                  )}
+                  {onNotInterested && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onNotInterested(video);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--ink)]/90 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    >
+                      <EyeOff className="h-4 w-4 text-[var(--ink-medium)]" />
+                      <span>Not interested</span>
+                    </button>
+                  )}
+                  {onShowLessLikeThis && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onShowLessLikeThis(video);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--ink)]/90 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    >
+                      <ThumbsDown className="h-4 w-4 text-[var(--ink-medium)]" />
+                      <span>Show less like this</span>
+                    </button>
+                  )}
+                  {onHideCreator && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onHideCreator(video.channelId);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--ink)]/90 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    >
+                      <EyeOff className="h-4 w-4 text-amber-500" />
+                      <span>Hide creator</span>
+                    </button>
+                  )}
+                  {onBlockCreator && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onBlockCreator(video.channelId);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                    >
+                      <Ban className="h-4 w-4" />
+                      <span>Block creator</span>
+                    </button>
+                  )}
+                  {onReportVideo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onReportVideo(video);
+                        setMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--ink)]/90 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    >
+                      <Flag className="h-4 w-4 text-[var(--ink-medium)]" />
+                      <span>Report content</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

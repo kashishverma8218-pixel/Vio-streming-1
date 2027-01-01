@@ -79,6 +79,21 @@ import {
 import { deleteUser } from 'firebase/auth';
 import { auth, testFirestoreConnection } from './firebase';
 import { playVioAppOpeningOnce, playVioSound } from './services/vioSoundService';
+import { ReportModal } from './components/ReportModal';
+import {
+  applyAndPersistLocalSignal,
+  loadLocalRecommendationProfile,
+  rankHomeFeed,
+  rankReelsFeed,
+  rankSearchResults,
+  reelToRankable,
+  resetRecommendationOnServer,
+  saveRecommendationPreferencesToServer,
+  sendRecommendationEventToServer,
+  syncRecommendationProfileFromServer,
+  UserRecommendationProfile,
+  videoToRankable,
+} from './services/recommendationService';
 import {
   subscribeChannels,
   upsertChannelDoc,
@@ -748,6 +763,19 @@ function MainApp() {
     return [];
   });
 
+  // Smart Recommendation Profile (per-user cached + synced privately with backend)
+  const [recommendationProfile, setRecommendationProfile] = useState<UserRecommendationProfile>(() =>
+    loadLocalRecommendationProfile(undefined)
+  );
+  const [reportTargetVideo, setReportTargetVideo] = useState<VideoItem | null>(null);
+  const [recToast, setRecToast] = useState<string | null>(null);
+  const showRecToast = useCallback((msg: string) => {
+    setRecToast(msg);
+    window.setTimeout(() => {
+      setRecToast((curr) => (curr === msg ? null : curr));
+    }, 2600);
+  }, []);
+
   const inFlightActionsRef = useRef<Set<string>>(new Set());
   const tryAcquireActionLock = useCallback((actionKey: string, cooldownMs: number = 350): boolean => {
     if (inFlightActionsRef.current.has(actionKey)) {
@@ -1311,12 +1339,17 @@ function MainApp() {
         })
         .catch(() => {});
 
+      syncRecommendationProfileFromServer(currentUser.uid)
+        .then((synced) => setRecommendationProfile(synced))
+        .catch(() => {});
+
       return () => {
         unsubNotifs();
         unsubPlaylists();
       };
     } else {
       setBlockedChannelIds([]);
+      setRecommendationProfile(loadLocalRecommendationProfile(undefined));
     }
   }, [currentUser]);
 
@@ -1525,6 +1558,22 @@ function MainApp() {
     incrementVideoViews(video.id);
     recordStreamAnalytics(video.id, { views: 1, watchTimeSeconds: 15 });
 
+    // Record rewatch signal when user returns to an already-watched video
+    const wasWatchedBefore = history.some((h) => h.videoId === video.id);
+    if (wasWatchedBefore) {
+      emitRecSignal({
+        signal: 'rewatch',
+        contentType: 'video',
+        feedType: 'home',
+        contentId: video.id,
+        creatorId: video.channelId,
+        category: video.category,
+        tags: video.tags,
+        watchDurationSeconds: Math.min(15, video.duration || 15),
+        contentDurationSeconds: video.duration || 180,
+      });
+    }
+
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -1552,6 +1601,19 @@ function MainApp() {
       ) {
         lastProgressSyncRef.current = { videoId: video.id, seconds };
         recordWatchHistory(currentUser.uid, video, seconds);
+        const recPayload = {
+          signal: 'watch' as const,
+          contentType: 'video' as const,
+          feedType: 'home' as const,
+          contentId: video.id,
+          creatorId: video.channelId,
+          category: video.category,
+          tags: video.tags,
+          watchDurationSeconds: seconds,
+          contentDurationSeconds: video.duration || 180,
+        };
+        setRecommendationProfile((prev) => applyAndPersistLocalSignal(prev, recPayload));
+        sendRecommendationEventToServer(recPayload).catch(() => {});
       }
     },
     [saveHistoryPref, currentUser]
@@ -1867,9 +1929,151 @@ function MainApp() {
       if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
         updateUserBlockedChannels(currentUser.uid, next).catch(() => {});
       }
+      if (!exists) {
+        setRecommendationProfile((prof) =>
+          applyAndPersistLocalSignal(prof, { signal: 'block_creator', creatorId: channelId })
+        );
+        if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
+          sendRecommendationEventToServer({ signal: 'block_creator', creatorId: channelId }).catch(() => {});
+        }
+      }
       return next;
     });
   };
+
+  const emitRecSignal = useCallback(
+    (params: {
+      signal:
+        | 'watch'
+        | 'rewatch'
+        | 'like'
+        | 'dislike'
+        | 'share'
+        | 'save'
+        | 'follow'
+        | 'skip'
+        | 'search'
+        | 'not_interested'
+        | 'show_less'
+        | 'show_more'
+        | 'hide_creator'
+        | 'block_creator'
+        | 'report';
+      contentType?: 'video' | 'reel';
+      feedType?: 'home' | 'reels' | 'following' | 'explore' | 'search';
+      contentId?: string;
+      creatorId?: string;
+      category?: string;
+      tags?: string[];
+      searchQuery?: string;
+      watchDurationSeconds?: number;
+      contentDurationSeconds?: number;
+    }) => {
+      setRecommendationProfile((prev) => applyAndPersistLocalSignal(prev, params));
+      if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
+        sendRecommendationEventToServer(params).catch(() => {});
+      }
+    },
+    [currentUser?.uid]
+  );
+
+  const handleVideoNotInterested = useCallback(
+    (video: VideoItem) => {
+      emitRecSignal({
+        signal: 'not_interested',
+        contentType: 'video',
+        contentId: video.id,
+        creatorId: video.channelId,
+        category: video.category,
+        tags: video.tags,
+      });
+      showRecToast('Removed from your recommendations');
+    },
+    [emitRecSignal, showRecToast]
+  );
+
+  const handleVideoShowLess = useCallback(
+    (video: VideoItem) => {
+      emitRecSignal({
+        signal: 'show_less',
+        contentType: 'video',
+        contentId: video.id,
+        creatorId: video.channelId,
+        category: video.category,
+        tags: video.tags,
+      });
+      showRecToast(`Showing less ${video.category || 'similar content'}`);
+    },
+    [emitRecSignal, showRecToast]
+  );
+
+  const handleVideoShowMore = useCallback(
+    (video: VideoItem) => {
+      emitRecSignal({
+        signal: 'show_more',
+        contentType: 'video',
+        contentId: video.id,
+        creatorId: video.channelId,
+        category: video.category,
+        tags: video.tags,
+      });
+      showRecToast(`Showing more ${video.category || 'similar content'}`);
+    },
+    [emitRecSignal, showRecToast]
+  );
+
+  const handleHideCreator = useCallback(
+    (channelId: string) => {
+      emitRecSignal({ signal: 'hide_creator', creatorId: channelId });
+      showRecToast('Creator hidden from recommendations');
+    },
+    [emitRecSignal, showRecToast]
+  );
+
+  const handleUnhideCreator = useCallback(
+    (channelId: string) => {
+      setRecommendationProfile((prev) => {
+        const next: UserRecommendationProfile = {
+          ...prev,
+          hiddenCreatorIds: prev.hiddenCreatorIds.filter((id) => id !== channelId),
+          updatedAt: Date.now(),
+        };
+        saveRecommendationPreferencesToServer(next).catch(() => {});
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleTogglePersonalization = useCallback((enabled: boolean) => {
+    setRecommendationProfile((prev) => {
+      const next: UserRecommendationProfile = {
+        ...prev,
+        personalizationEnabled: enabled,
+        updatedAt: Date.now(),
+      };
+      saveRecommendationPreferencesToServer(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleClearRecommendationHistory = useCallback(() => {
+    setRecommendationProfile((prev) => {
+      resetRecommendationOnServer('history', prev)
+        .then((next) => setRecommendationProfile(next))
+        .catch(() => {});
+      return prev;
+    });
+  }, []);
+
+  const handleResetPersonalization = useCallback(() => {
+    setRecommendationProfile((prev) => {
+      resetRecommendationOnServer('full', prev)
+        .then((next) => setRecommendationProfile(next))
+        .catch(() => {});
+      return prev;
+    });
+  }, []);
 
   const handleDeleteOwnAccount = async () => {
     if (!auth.currentUser) {
@@ -1922,6 +2126,9 @@ function MainApp() {
       if (!current) return prev;
       const nextFollow = !(current.isFollowing ?? false);
       const currCount = current.followersCount ?? 0;
+      if (nextFollow) {
+        emitRecSignal({ signal: 'follow', creatorId: channelId });
+      }
       return {
         ...prev,
         [channelId]: {
@@ -1975,6 +2182,17 @@ function MainApp() {
       prev.includes(videoId) ? prev.filter((id) => id !== videoId) : [videoId, ...prev]
     );
     setDislikedVideoIds((prev) => prev.filter((id) => id !== videoId));
+    const likedTarget = videos.find((v) => v.id === videoId);
+    if (likedTarget && !likedTarget.userLiked) {
+      emitRecSignal({
+        signal: 'like',
+        contentType: 'video',
+        contentId: videoId,
+        creatorId: likedTarget.channelId,
+        category: likedTarget.category,
+        tags: likedTarget.tags,
+      });
+    }
   };
 
   const handleToggleDislike = (videoId: string) => {
@@ -2007,15 +2225,39 @@ function MainApp() {
     setDislikedVideoIds((prev) =>
       prev.includes(videoId) ? prev.filter((id) => id !== videoId) : [videoId, ...prev]
     );
+    if (existingVideo && !existingVideo.userDisliked) {
+      emitRecSignal({
+        signal: 'dislike',
+        contentType: 'video',
+        contentId: videoId,
+        creatorId: existingVideo.channelId,
+        category: existingVideo.category,
+        tags: existingVideo.tags,
+      });
+    }
   };
 
   const handleToggleWatchLater = (videoId: string) => {
+    const isAdding = !watchLaterIds.includes(videoId);
     if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
       toggleWatchLaterDoc(currentUser.uid, videoId).catch(() => {});
     }
     setWatchLaterIds((prev) =>
       prev.includes(videoId) ? prev.filter((id) => id !== videoId) : [videoId, ...prev]
     );
+    if (isAdding) {
+      const target = videos.find((v) => v.id === videoId);
+      if (target) {
+        emitRecSignal({
+          signal: 'save',
+          contentType: 'video',
+          contentId: target.id,
+          creatorId: target.channelId,
+          category: target.category,
+          tags: target.tags,
+        });
+      }
+    }
   };
 
   const handleAddComment = (videoId: string, content: string) => {
@@ -2432,6 +2674,7 @@ function MainApp() {
   // Reel Actions
   const handleToggleLikeReel = (reelId: string) => {
     if (!tryAcquireActionLock(`like:reel:${reelId}`, 350)) return;
+    const existing = reels.find((r) => r.id === reelId);
     if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
       toggleLike(currentUser.uid, reelId, 'reel', 'like').catch(() => {});
     }
@@ -2446,9 +2689,21 @@ function MainApp() {
           : r
       )
     );
+    if (existing && !existing.userLiked) {
+      emitRecSignal({
+        signal: 'like',
+        contentType: 'reel',
+        feedType: 'reels',
+        contentId: existing.id,
+        creatorId: existing.channelId,
+        category: existing.category || 'Reels',
+        tags: existing.tags,
+      });
+    }
   };
 
   const handleToggleSaveReel = (reelId: string) => {
+    const existing = reels.find((r) => r.id === reelId);
     if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
       toggleSavedReelDoc(currentUser.uid, reelId).catch(() => {});
     }
@@ -2457,6 +2712,17 @@ function MainApp() {
         r.id === reelId ? { ...r, userSaved: !r.userSaved } : r
       )
     );
+    if (existing && !existing.userSaved) {
+      emitRecSignal({
+        signal: 'save',
+        contentType: 'reel',
+        feedType: 'reels',
+        contentId: existing.id,
+        creatorId: existing.channelId,
+        category: existing.category || 'Reels',
+        tags: existing.tags,
+      });
+    }
   };
 
   const handleAddReelComment = (reelId: string, text: string) => {
@@ -2528,19 +2794,23 @@ function MainApp() {
   const isWithinPublicReelLimit = (r: ReelItem): boolean =>
     r.duration === undefined ? true : validateVideoDuration(r.duration, 'reel').valid;
 
-  // Filtered Videos for Homepage / Trending (includes title, description, category names, tags, and channel names)
-  const filteredVideos = videos.filter((v) => {
+  // Smart ranked videos for Home Feed & Search (independent ranking algorithms)
+  const followedCreatorIds = Object.values(channels)
+    .filter((ch) => ch.isSubscribed || ch.isFollowing)
+    .map((ch) => ch.id);
+  const activeRecProfile: UserRecommendationProfile = {
+    ...recommendationProfile,
+    followedCreatorIds: Array.from(
+      new Set([...(recommendationProfile.followedCreatorIds || []), ...followedCreatorIds])
+    ),
+    recentSearchTerms: Array.from(
+      new Set([...(recommendationProfile.recentSearchTerms || []), ...searchHistory])
+    ).slice(0, 25),
+  };
+
+  const baseEligibleVideos = videos.filter((v) => {
     if (blockedChannelsSet.has(v.channelId) || suspendedChannelsSet.has(v.channelId)) return false;
     if (!isWithinPublicVideoLimit(v)) return false;
-
-    const term = activeSearchTerm.toLowerCase().trim();
-    const matchesSearch =
-      !term ||
-      v.title.toLowerCase().includes(term) ||
-      v.description.toLowerCase().includes(term) ||
-      v.category.toLowerCase().includes(term) ||
-      v.tags.some((t) => t.toLowerCase().includes(term)) ||
-      (channels[v.channelId]?.name?.toLowerCase().includes(term) ?? false);
 
     const matchesCategory =
       selectedCategory === 'All'
@@ -2559,18 +2829,47 @@ function MainApp() {
         Boolean(currentUser?.uid && (v.ownerId === currentUser.uid || v.uploaderId === currentUser.uid || v.userId === currentUser.uid)));
     const matchesSafeSearch = !restrictedModePref || !v.ageRestricted;
 
-    return matchesSearch && matchesCategory && matchesVisibility && matchesSafeSearch;
+    return matchesCategory && matchesVisibility && matchesSafeSearch;
   });
 
-  const visibleReels = reels.filter(
-    (r) =>
-      !blockedChannelsSet.has(r.channelId) &&
-      !suspendedChannelsSet.has(r.channelId) &&
-      isWithinPublicReelLimit(r) &&
-      ((r.visibility || 'public') === 'public' ||
-        (r.visibility !== 'unlisted' &&
-          Boolean(currentUser?.uid && (r.ownerId === currentUser.uid || r.uploaderId === currentUser.uid))))
-  );
+  const term = activeSearchTerm.toLowerCase().trim();
+  const rankableVideos = baseEligibleVideos.map((v) => videoToRankable(v, channels));
+  const filteredVideos = term
+    ? rankSearchResults(rankableVideos, {
+        profile: activeRecProfile,
+        viewerUid: currentUser?.uid,
+        blockedCreatorIds: blockedChannelIds,
+        restrictedMode: restrictedModePref,
+        searchQuery: term,
+      }).map((r) => r.item._video)
+    : rankHomeFeed(rankableVideos, {
+        profile: activeRecProfile,
+        viewerUid: currentUser?.uid,
+        blockedCreatorIds: blockedChannelIds,
+        restrictedMode: restrictedModePref,
+        maxConsecutiveSameCreator: 2,
+      }).map((r) => r.item._video);
+
+  const visibleReels = rankReelsFeed(
+    reels
+      .filter(
+        (r) =>
+          !blockedChannelsSet.has(r.channelId) &&
+          !suspendedChannelsSet.has(r.channelId) &&
+          isWithinPublicReelLimit(r) &&
+          ((r.visibility || 'public') === 'public' ||
+            (r.visibility !== 'unlisted' &&
+              Boolean(currentUser?.uid && (r.ownerId === currentUser.uid || r.uploaderId === currentUser.uid))))
+      )
+      .map((r) => reelToRankable(r, channels)),
+    {
+      profile: activeRecProfile,
+      viewerUid: currentUser?.uid,
+      blockedCreatorIds: blockedChannelIds,
+      restrictedMode: restrictedModePref,
+      maxConsecutiveSameCreator: 1,
+    }
+  ).map((r) => r.item._reel);
 
   const trendingVideos = videos.filter(
     (v) =>
@@ -2615,6 +2914,7 @@ function MainApp() {
           setActiveSearchTerm(q);
           if (q) {
             setSearchHistory((prev) => [q, ...prev.filter((term) => term !== q)].slice(0, 10));
+            emitRecSignal({ signal: 'search', feedType: 'search', searchQuery: q });
             if (currentUser?.uid && auth.currentUser?.uid === currentUser.uid) {
               recordSearchQuery(currentUser.uid, q);
             }
@@ -2747,9 +3047,32 @@ function MainApp() {
             <WatchView
               video={activeVideo}
               channel={activeChannel}
-              recommendedVideos={videos.filter(
-                (v) => v.id !== activeVideo.id && !blockedChannelsSet.has(v.channelId)
-              )}
+              recommendedVideos={rankHomeFeed(
+                videos
+                  .filter(
+                    (v) =>
+                      v.id !== activeVideo.id &&
+                      !blockedChannelsSet.has(v.channelId) &&
+                      !suspendedChannelsSet.has(v.channelId) &&
+                      isWithinPublicVideoLimit(v)
+                  )
+                  .map((v) => videoToRankable(v, channels)),
+                {
+                  profile: activeRecProfile,
+                  viewerUid: currentUser?.uid,
+                  blockedCreatorIds: blockedChannelIds,
+                  restrictedMode: restrictedModePref,
+                  contextItem: {
+                    id: activeVideo.id,
+                    category: activeVideo.category,
+                    tags: activeVideo.tags,
+                    hashtags: activeVideo.hashtags,
+                    channelId: activeVideo.channelId,
+                    language: activeVideo.language,
+                  },
+                  maxConsecutiveSameCreator: 2,
+                }
+              ).map((r) => r.item._video)}
               channels={channels}
               comments={commentsMap[activeVideo.id] || []}
               onPlayVideo={handlePlayVideo}
@@ -3058,6 +3381,12 @@ function MainApp() {
                                   playlists={playlists}
                                   onAddToPlaylist={handleToggleVideoInPlaylist}
                                   onCreatePlaylist={handleCreatePlaylist}
+                                  onNotInterested={handleVideoNotInterested}
+                                  onShowLessLikeThis={handleVideoShowLess}
+                                  onShowMoreLikeThis={handleVideoShowMore}
+                                  onHideCreator={handleHideCreator}
+                                  onBlockCreator={handleToggleBlockChannel}
+                                  onReportVideo={(v) => setReportTargetVideo(v)}
                                 />
                               </div>
                             ))}
@@ -3143,6 +3472,12 @@ function MainApp() {
                                   playlists={playlists}
                                   onAddToPlaylist={handleToggleVideoInPlaylist}
                                   onCreatePlaylist={handleCreatePlaylist}
+                                  onNotInterested={handleVideoNotInterested}
+                                  onShowLessLikeThis={handleVideoShowLess}
+                                  onShowMoreLikeThis={handleVideoShowMore}
+                                  onHideCreator={handleHideCreator}
+                                  onBlockCreator={handleToggleBlockChannel}
+                                  onReportVideo={(v) => setReportTargetVideo(v)}
                                 />
                               </div>
                             ))}
@@ -3160,6 +3495,12 @@ function MainApp() {
                                 playlists={playlists}
                                 onAddToPlaylist={handleToggleVideoInPlaylist}
                                 onCreatePlaylist={handleCreatePlaylist}
+                                onNotInterested={handleVideoNotInterested}
+                                onShowLessLikeThis={handleVideoShowLess}
+                                onShowMoreLikeThis={handleVideoShowMore}
+                                onHideCreator={handleHideCreator}
+                                onBlockCreator={handleToggleBlockChannel}
+                                onReportVideo={(v) => setReportTargetVideo(v)}
                               />
                             ))}
                           </div>
@@ -3185,6 +3526,16 @@ function MainApp() {
               watchLaterIds={watchLaterIds}
               playlists={playlists}
               onAddToPlaylist={handleToggleVideoInPlaylist}
+              recommendationProfile={activeRecProfile}
+              viewerUid={currentUser?.uid}
+              blockedChannelIds={blockedChannelIds}
+              restrictedMode={restrictedModePref}
+              onNotInterested={handleVideoNotInterested}
+              onShowLessLikeThis={handleVideoShowLess}
+              onShowMoreLikeThis={handleVideoShowMore}
+              onHideCreator={handleHideCreator}
+              onBlockCreator={handleToggleBlockChannel}
+              onReportVideo={(v) => setReportTargetVideo(v)}
             />
           )}
 
@@ -3209,6 +3560,54 @@ function MainApp() {
               }}
               initialReelId={initialReelId}
               onShareReelToDm={handleShareReelToDm}
+              onNotInterestedReel={(reel) =>
+                emitRecSignal({
+                  signal: 'not_interested',
+                  contentType: 'reel',
+                  feedType: 'reels',
+                  contentId: reel.id,
+                  creatorId: reel.channelId,
+                  category: reel.category || 'Reels',
+                  tags: reel.tags,
+                })
+              }
+              onShowLessReel={(reel) =>
+                emitRecSignal({
+                  signal: 'show_less',
+                  contentType: 'reel',
+                  feedType: 'reels',
+                  contentId: reel.id,
+                  creatorId: reel.channelId,
+                  category: reel.category || 'Reels',
+                  tags: reel.tags,
+                })
+              }
+              onShowMoreReel={(reel) =>
+                emitRecSignal({
+                  signal: 'show_more',
+                  contentType: 'reel',
+                  feedType: 'reels',
+                  contentId: reel.id,
+                  creatorId: reel.channelId,
+                  category: reel.category || 'Reels',
+                  tags: reel.tags,
+                })
+              }
+              onHideCreator={handleHideCreator}
+              onBlockCreator={handleToggleBlockChannel}
+              onReelEngagement={(reel, watchSec, isSkip) =>
+                emitRecSignal({
+                  signal: isSkip ? 'skip' : 'watch',
+                  contentType: 'reel',
+                  feedType: 'reels',
+                  contentId: reel.id,
+                  creatorId: reel.channelId,
+                  category: reel.category || 'Reels',
+                  tags: reel.tags,
+                  watchDurationSeconds: watchSec,
+                  contentDurationSeconds: reel.duration || 20,
+                })
+              }
             />
           )}
 
@@ -3334,6 +3733,16 @@ function MainApp() {
               watchLaterIds={watchLaterIds}
               playlists={playlists}
               onAddToPlaylist={handleToggleVideoInPlaylist}
+              recommendationProfile={activeRecProfile}
+              viewerUid={currentUser?.uid}
+              blockedChannelIds={blockedChannelIds}
+              restrictedMode={restrictedModePref}
+              onNotInterested={handleVideoNotInterested}
+              onShowLessLikeThis={handleVideoShowLess}
+              onShowMoreLikeThis={handleVideoShowMore}
+              onHideCreator={handleHideCreator}
+              onBlockCreator={handleToggleBlockChannel}
+              onReportVideo={(v) => setReportTargetVideo(v)}
             />
           )}
 
@@ -3542,8 +3951,41 @@ function MainApp() {
         blockedChannelIds={blockedChannelIds}
         channelsMap={channels}
         onUnblockChannel={handleToggleBlockChannel}
+        personalizationEnabled={recommendationProfile.personalizationEnabled}
+        onTogglePersonalization={handleTogglePersonalization}
+        hiddenCreatorIds={recommendationProfile.hiddenCreatorIds}
+        onUnhideCreator={handleUnhideCreator}
+        onClearRecommendationHistory={handleClearRecommendationHistory}
+        onResetPersonalization={handleResetPersonalization}
         onDeleteAccount={currentUser?.uid ? handleDeleteOwnAccount : undefined}
       />
+
+      {reportTargetVideo && (
+        <ReportModal
+          isOpen={Boolean(reportTargetVideo)}
+          onClose={() => setReportTargetVideo(null)}
+          targetId={reportTargetVideo.id}
+          targetType="video"
+          targetTitle={reportTargetVideo.title}
+          onSubmitted={() => {
+            emitRecSignal({
+              signal: 'report',
+              contentType: 'video',
+              contentId: reportTargetVideo.id,
+              creatorId: reportTargetVideo.channelId,
+              category: reportTargetVideo.category,
+              tags: reportTargetVideo.tags,
+            });
+            showRecToast('Report submitted & hidden from your feed');
+          }}
+        />
+      )}
+
+      {recToast && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 rounded-full bg-[var(--ink)] text-[var(--bg)] px-4 py-2 text-xs font-semibold shadow-xl pointer-events-none">
+          {recToast}
+        </div>
+      )}
 
       <ShareToDmModal
         isOpen={Boolean(shareToDmContent)}

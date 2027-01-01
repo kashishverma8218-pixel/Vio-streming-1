@@ -48,6 +48,7 @@ import {
 import { createManagementRouter } from './server/managementRoutes';
 import { createMusicRouter } from './server/musicRoutes';
 import { createR2Router } from './server/r2Routes';
+import { createRecommendationRouter } from './server/recommendationRoutes';
 import {
   isOriginAllowedByPolicy,
   isPermissionDeniedErr,
@@ -1645,6 +1646,9 @@ async function startServer() {
 
   // 10c. Cloudflare R2 Per-User Cloud Storage & Backup Routes
   app.use('/api/r2', createR2Router());
+
+  // 10d. Smart Recommendation Engine & Anti-Spam Signal Routes
+  app.use('/api/recommendations', createRecommendationRouter());
 
   // 11. Creator Monetization, Account Management & Owner Administration Routes
   app.use('/api', interactionLimiter, createManagementRouter());

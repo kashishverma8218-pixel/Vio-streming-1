@@ -14,6 +14,13 @@ import { VideoItem, Channel, PlaylistItem } from '../types/video';
 import { VideoCard } from './VideoCard';
 import { EmptyState } from './EmptyState';
 import { CATEGORIES } from '../utils/formatters';
+import {
+  createDefaultRecommendationProfile,
+  paginateRankedFeed,
+  rankExploreFeed,
+  UserRecommendationProfile,
+  videoToRankable,
+} from '../services/recommendationService';
 
 interface CustomFeedViewProps {
   videos: VideoItem[];
@@ -24,6 +31,16 @@ interface CustomFeedViewProps {
   watchLaterIds: string[];
   playlists?: PlaylistItem[];
   onAddToPlaylist?: (playlistId: string, videoId: string) => void;
+  recommendationProfile?: UserRecommendationProfile;
+  viewerUid?: string;
+  blockedChannelIds?: string[];
+  restrictedMode?: boolean;
+  onNotInterested?: (video: VideoItem) => void;
+  onShowLessLikeThis?: (video: VideoItem) => void;
+  onShowMoreLikeThis?: (video: VideoItem) => void;
+  onHideCreator?: (channelId: string) => void;
+  onBlockCreator?: (channelId: string) => void;
+  onReportVideo?: (video: VideoItem) => void;
 }
 
 export const CustomFeedView: React.FC<CustomFeedViewProps> = ({
@@ -35,6 +52,16 @@ export const CustomFeedView: React.FC<CustomFeedViewProps> = ({
   watchLaterIds,
   playlists = [],
   onAddToPlaylist,
+  recommendationProfile,
+  viewerUid,
+  blockedChannelIds = [],
+  restrictedMode = false,
+  onNotInterested,
+  onShowLessLikeThis,
+  onShowMoreLikeThis,
+  onHideCreator,
+  onBlockCreator,
+  onReportVideo,
 }) => {
   // Feed sorting profiles
   const [algoMode, setAlgoMode] = useState<'smart' | 'viral' | 'fresh' | 'underrated'>('smart');
@@ -60,45 +87,21 @@ export const CustomFeedView: React.FC<CustomFeedViewProps> = ({
     return ['all', ...Array.from(new Set([...base, ...dynamic]))];
   }, [videos]);
 
-  // Compute score for each video
+  // Independent Explore ranking (quality ratio, freshness, diversity & new-creator fairness)
   const scoredVideos = useMemo(() => {
-    return videos
-      .filter((v) => (v.visibility || 'public') !== 'private')
-      .map((video) => {
-        const views = video.views || 0;
-        const likes = video.likes || 0;
-        const likeRatio = views > 0 ? (likes / views) * 100 : 0;
-
-        let recencyWeight = 1.0;
-        if (video.publishedAt.includes('day') || video.publishedAt.includes('hour') || video.publishedAt.includes('Just')) {
-          recencyWeight = 3.0;
-        } else if (video.publishedAt.includes('week')) {
-          recencyWeight = 2.0;
-        }
-
-        let score = 0;
-        if (algoMode === 'smart') {
-          score = views * 0.2 + likes * 2.5 + likeRatio * 50 + recencyWeight * 100;
-        } else if (algoMode === 'viral') {
-          score = views * 0.6 + likes * 3.0 + (video.isTrending ? 500 : 0);
-        } else if (algoMode === 'fresh') {
-          score = recencyWeight * 300 + (video.createdAt || 0) * 0.000001 + likes * 1.5;
-        } else if (algoMode === 'underrated') {
-          score = likeRatio * 150 + (views < 200000 ? 300 : 50);
-        }
-
-        return { video, score };
-      })
-      .filter(({ video }) => {
-        if (tagFilter === 'all') return true;
-        return (
-          video.category.toLowerCase() === tagFilter.toLowerCase() ||
-          video.tags.some((t) => t.toLowerCase().includes(tagFilter.toLowerCase()))
-        );
-      })
-      .sort((a, b) => b.score - a.score)
-      .map(({ video }) => video);
-  }, [videos, algoMode, tagFilter]);
+    const profile = recommendationProfile || createDefaultRecommendationProfile(viewerUid);
+    const candidates = videos.map((v) => videoToRankable(v, channels));
+    const ranked = rankExploreFeed(candidates, {
+      profile,
+      viewerUid,
+      blockedCreatorIds: blockedChannelIds,
+      restrictedMode,
+      exploreMode: algoMode,
+      categoryFilter: tagFilter,
+      maxConsecutiveSameCreator: 1,
+    });
+    return ranked.map((r) => r.item._video);
+  }, [videos, channels, algoMode, tagFilter, recommendationProfile, viewerUid, blockedChannelIds, restrictedMode]);
 
   // Reset pagination when filters change
   useEffect(() => {
@@ -132,7 +135,7 @@ export const CustomFeedView: React.FC<CustomFeedViewProps> = ({
     return () => observer.disconnect();
   }, [visibleCount, scoredVideos.length, isLoadingMore, handleLoadMore]);
 
-  const visibleVideos = scoredVideos.slice(0, visibleCount);
+  const visibleVideos = paginateRankedFeed(scoredVideos, visibleCount).items;
 
   return (
     <div className="mx-auto max-w-7xl px-3 sm:px-6 py-4 sm:py-6 space-y-6">
@@ -255,6 +258,12 @@ export const CustomFeedView: React.FC<CustomFeedViewProps> = ({
               isWatchLater={watchLaterIds.includes(video.id)}
               playlists={playlists}
               onAddToPlaylist={onAddToPlaylist}
+              onNotInterested={onNotInterested}
+              onShowLessLikeThis={onShowLessLikeThis}
+              onShowMoreLikeThis={onShowMoreLikeThis}
+              onHideCreator={onHideCreator}
+              onBlockCreator={onBlockCreator}
+              onReportVideo={onReportVideo}
             />
           ))}
         </div>

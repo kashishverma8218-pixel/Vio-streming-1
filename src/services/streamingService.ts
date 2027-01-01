@@ -233,6 +233,10 @@ export interface UploadPermissionCheck {
   uid?: string;
   email?: string | null;
   storageReady: boolean;
+  r2Ready?: boolean;
+  r2Configured?: boolean;
+  r2PublicCdnConfigured?: boolean;
+  activeStorageProvider?: 'gcs' | 'r2' | 'none';
   transcoderReady: boolean;
   bucketName?: string;
   storageError?: string;
@@ -363,6 +367,9 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
     });
 
     let storageReady = false;
+    let r2Configured = false;
+    let r2Ready = false;
+    let r2PublicCdnConfigured = false;
     let transcoderReady = false;
     let bucketName: string | undefined;
     let storageError: string | undefined;
@@ -376,7 +383,11 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
       });
       const cs = data?.cloudStorageAndHls || {};
       const ct = cs?.hlsTranscoding || {};
+      const r2 = data?.r2Storage || {};
       storageReady = Boolean(cs.bucketAccessible);
+      r2Configured = Boolean(r2.configured);
+      r2Ready = Boolean(r2.accessible);
+      r2PublicCdnConfigured = Boolean(r2.publicCdnConfigured);
       transcoderReady = Boolean(ct.apiAccessible);
       bucketName = typeof cs.bucketName === 'string' ? cs.bucketName : undefined;
       storageError = typeof cs.bucketError === 'string' ? cs.bucketError : undefined;
@@ -390,14 +401,28 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
         fallbackLabel: 'Backend Health Check (/api/health)',
       });
       storageReady = Boolean(data?.readiness?.storageReady);
+      r2Configured = Boolean(data?.readiness?.r2Configured);
+      r2Ready = Boolean(data?.readiness?.r2Ready);
       transcoderReady = Boolean(data?.readiness?.transcoderReady);
     }
 
+    const r2PublishReady = r2Ready && r2PublicCdnConfigured;
+    const activeStorageProvider: 'gcs' | 'r2' | 'none' = storageReady
+      ? 'gcs'
+      : r2PublishReady
+      ? 'r2'
+      : 'none';
+
     let message: string | undefined;
-    if (!storageReady) {
-      message =
-        storageError ||
-        'Cloud Storage bucket is not accessible yet. Direct video uploads require an active Storage bucket, or you can publish via HTTPS Stream URL.';
+    if (activeStorageProvider === 'none') {
+      if (r2Ready && !r2PublicCdnConfigured) {
+        message =
+          'Cloudflare R2 is connected, but R2_PUBLIC_BASE_URL is not configured yet for public streaming. Save to Local Vault (offline) or publish via HTTPS Stream URL.';
+      } else {
+        message =
+          storageError ||
+          'Cloud Storage bucket is not enabled in Firebase Console yet. Save this video to Local Vault (offline), publish via HTTPS Stream URL, or enable Firebase Storage / Cloudflare R2.';
+      }
     }
 
     return {
@@ -405,6 +430,10 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
       uid: user.uid,
       email: user.email,
       storageReady,
+      r2Configured,
+      r2Ready,
+      r2PublicCdnConfigured,
+      activeStorageProvider,
       transcoderReady,
       bucketName,
       storageError,
@@ -417,6 +446,10 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
       uid: user.uid,
       email: user.email,
       storageReady: false,
+      r2Configured: false,
+      r2Ready: false,
+      r2PublicCdnConfigured: false,
+      activeStorageProvider: 'none',
       transcoderReady: false,
       message: err?.message || 'Media server unreachable.',
     };

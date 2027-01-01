@@ -805,6 +805,76 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["uid", "updatedAt"]
+    },
+    "RecommendationProfile": {
+      "title": "RecommendationProfile",
+      "description": "Private owner-only user recommendation preferences, experiment assignment, and behavioral interest profile",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "uid": { "type": "string" },
+        "personalizationEnabled": { "type": "boolean" },
+        "experimentVariant": { "type": "string", "enum": ["baseline_v1", "discovery_boost_v1", "depth_retention_v1"] },
+        "categoryScores": { "type": "object" },
+        "tagScores": { "type": "object" },
+        "creatorAffinity": { "type": "object" },
+        "watchCompletionByContent": { "type": "object" },
+        "rewatchCounts": { "type": "object" },
+        "skippedIds": { "type": "array", "items": { "type": "string" } },
+        "notInterestedIds": { "type": "array", "items": { "type": "string" } },
+        "hiddenCreatorIds": { "type": "array", "items": { "type": "string" } },
+        "showLessCategories": { "type": "array", "items": { "type": "string" } },
+        "showMoreCategories": { "type": "array", "items": { "type": "string" } },
+        "recentSearchTerms": { "type": "array", "items": { "type": "string" } },
+        "likedIds": { "type": "array", "items": { "type": "string" } },
+        "dislikedIds": { "type": "array", "items": { "type": "string" } },
+        "savedIds": { "type": "array", "items": { "type": "string" } },
+        "sharedIds": { "type": "array", "items": { "type": "string" } },
+        "followedCreatorIds": { "type": "array", "items": { "type": "string" } },
+        "reportedIds": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["version", "uid", "personalizationEnabled", "experimentVariant", "updatedAt"]
+    },
+    "RecommendationEvent": {
+      "title": "RecommendationEvent",
+      "description": "Immutable server-validated recommendation interaction event (server write only; admin audit read only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "contentId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["video", "reel"] },
+        "creatorId": { "type": "string" },
+        "signal": { "type": "string", "enum": ["impression", "watch", "rewatch", "like", "dislike", "share", "save", "follow", "skip", "search", "not_interested", "show_less", "show_more", "hide_creator", "block_creator", "report"] },
+        "feedType": { "type": "string", "enum": ["home", "reels", "following", "explore", "search"] },
+        "category": { "type": "string" },
+        "watchDurationSeconds": { "type": "number" },
+        "contentDurationSeconds": { "type": "number" },
+        "serverCompletionRatio": { "type": "number" },
+        "flaggedSuspicious": { "type": "boolean" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "uid", "contentType", "signal", "feedType", "createdAt"]
+    },
+    "RecommendationAggregate": {
+      "title": "RecommendationAggregate",
+      "description": "Server-maintained engagement quality aggregate per video or reel (prevents client score forging)",
+      "type": "object",
+      "properties": {
+        "contentId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["video", "reel"] },
+        "validatedViews": { "type": "number" },
+        "totalWatchSeconds": { "type": "number" },
+        "rewatchCount": { "type": "number" },
+        "shareCount": { "type": "number" },
+        "saveCount": { "type": "number" },
+        "skipCount": { "type": "number" },
+        "notInterestedCount": { "type": "number" },
+        "reportCount": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["contentId", "contentType", "updatedAt"]
     }
   },
   "firestore": {
@@ -987,6 +1057,18 @@
     "/musicRateLimits/{uid}": {
       "schema": "MusicRateLimit",
       "description": "Server-timestamp rate-limiting records for music uploads and copyright reports"
+    },
+    "/recommendationProfiles/{uid}": {
+      "schema": "RecommendationProfile",
+      "description": "Owner-only private personalization profile, feedback controls, and experiment variant"
+    },
+    "/recommendationEvents/{eventId}": {
+      "schema": "RecommendationEvent",
+      "description": "Immutable server-validated recommendation signals (server write only; admin audit read only)"
+    },
+    "/recommendationAggregates/{contentId}": {
+      "schema": "RecommendationAggregate",
+      "description": "Server-maintained content engagement quality aggregates (server write only; admin audit read only)"
     }
   }
 }

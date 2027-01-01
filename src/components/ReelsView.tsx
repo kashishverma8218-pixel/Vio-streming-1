@@ -33,7 +33,10 @@ import {
   Globe,
   Loader2,
   RotateCcw,
-  AlertCircle
+  AlertCircle,
+  ThumbsUp,
+  ThumbsDown,
+  Ban
 } from 'lucide-react';
 import Hls from 'hls.js';
 import { auth } from '../firebase';
@@ -73,6 +76,12 @@ interface ReelsViewProps {
   onOpenUpload?: () => void;
   initialReelId?: string;
   onShareReelToDm?: (reel: ReelItem) => void;
+  onNotInterestedReel?: (reel: ReelItem) => void;
+  onShowLessReel?: (reel: ReelItem) => void;
+  onShowMoreReel?: (reel: ReelItem) => void;
+  onHideCreator?: (channelId: string) => void;
+  onBlockCreator?: (channelId: string) => void;
+  onReelEngagement?: (reel: ReelItem, watchDurationSeconds: number, isSkip: boolean) => void;
 }
 
 const FALLBACK_AVATAR = DEFAULT_AVATAR_URL;
@@ -94,6 +103,12 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   onOpenUpload,
   initialReelId,
   onShareReelToDm,
+  onNotInterestedReel,
+  onShowLessReel,
+  onShowMoreReel,
+  onHideCreator,
+  onBlockCreator,
+  onReelEngagement,
 }) => {
   const { t } = useLanguage();
   const [activeIndex, setActiveIndex] = useState(() => {
@@ -118,6 +133,19 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const [newCommentText, setNewCommentText] = useState('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [fitMode, setFitMode] = useState<'auto' | 'contain' | 'cover'>('auto');
+  const activeReelStartRef = useRef<{ reel: ReelItem; startedAt: number } | null>(null);
+
+  useEffect(() => {
+    const prev = activeReelStartRef.current;
+    const current = reels[activeIndex];
+    if (prev && onReelEngagement && (!current || prev.reel.id !== current.id)) {
+      const elapsedSec = Math.max(0, (Date.now() - prev.startedAt) / 1000);
+      if (elapsedSec >= 0.8) {
+        onReelEngagement(prev.reel, elapsedSec, elapsedSec < 3.0);
+      }
+    }
+    activeReelStartRef.current = current ? { reel: current, startedAt: Date.now() } : null;
+  }, [activeIndex, reels, onReelEngagement]);
   const [videoRatios, setVideoRatios] = useState<Record<string, number>>({});
   const [progress, setProgress] = useState(0);
   const [viewMode, setViewMode] = useState<'feed' | 'series'>('feed');
@@ -1380,6 +1408,81 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 <Share2 className="h-5 w-5 text-[var(--ink)]" />
                 <span>Share</span>
               </button>
+
+              {onShowMoreReel && activeReel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onShowMoreReel(activeReel);
+                    setMoreMenuOpen(false);
+                    showToast('We will show more reels like this');
+                  }}
+                  className="flex w-full items-center gap-4 px-4 py-3.5 rounded-xl hover:bg-[var(--card-hover)] text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <ThumbsUp className="h-5 w-5 text-emerald-500" />
+                  <span>Show more like this</span>
+                </button>
+              )}
+
+              {onNotInterestedReel && activeReel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onNotInterestedReel(activeReel);
+                    setMoreMenuOpen(false);
+                    showToast('Marked as not interested');
+                  }}
+                  className="flex w-full items-center gap-4 px-4 py-3.5 rounded-xl hover:bg-[var(--card-hover)] text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <EyeOff className="h-5 w-5 text-[var(--ink-medium)]" />
+                  <span>Not interested</span>
+                </button>
+              )}
+
+              {onShowLessReel && activeReel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onShowLessReel(activeReel);
+                    setMoreMenuOpen(false);
+                    showToast('Showing fewer reels in this category');
+                  }}
+                  className="flex w-full items-center gap-4 px-4 py-3.5 rounded-xl hover:bg-[var(--card-hover)] text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <ThumbsDown className="h-5 w-5 text-[var(--ink-medium)]" />
+                  <span>Show less like this</span>
+                </button>
+              )}
+
+              {onHideCreator && activeReel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onHideCreator(activeReel.channelId);
+                    setMoreMenuOpen(false);
+                    showToast('Creator hidden from recommendations');
+                  }}
+                  className="flex w-full items-center gap-4 px-4 py-3.5 rounded-xl hover:bg-[var(--card-hover)] text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <EyeOff className="h-5 w-5 text-amber-500" />
+                  <span>Hide creator</span>
+                </button>
+              )}
+
+              {onBlockCreator && activeReel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBlockCreator(activeReel.channelId);
+                    setMoreMenuOpen(false);
+                    showToast('Creator blocked');
+                  }}
+                  className="flex w-full items-center gap-4 px-4 py-3.5 rounded-xl hover:bg-rose-500/10 text-sm font-medium text-rose-500 transition-colors cursor-pointer"
+                >
+                  <Ban className="h-5 w-5" />
+                  <span>Block creator</span>
+                </button>
+              )}
 
               <button
                 type="button"

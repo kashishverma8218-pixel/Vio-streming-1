@@ -41,7 +41,8 @@ import {
   Hash,
   Video,
   Clapperboard,
-  Music2
+  Music2,
+  HardDrive
 } from 'lucide-react';
 import { VideoItem, ReelItem, Channel } from '../types/video';
 import { CATEGORIES } from '../utils/formatters';
@@ -86,6 +87,8 @@ import {
   renderFilteredThumbnailDataUrl,
 } from '../services/vioFilterEngine';
 import { SharedFilterEditorPanel } from './SharedFilterEditorPanel';
+import { saveVideoToLocalVault } from '../services/localVideoVault';
+import { uploadFileToR2WithProgress } from '../services/r2ClientService';
 
 interface VideoUploadModalProps {
   isOpen: boolean;
@@ -227,6 +230,9 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   const [ageRestricted, setAgeRestricted] = useState<boolean>(false);
 
   const [error, setError] = useState<string | null>(null);
+  const [storageUnavailable, setStorageUnavailable] = useState<boolean>(false);
+  const [isSavingToVault, setIsSavingToVault] = useState<boolean>(false);
+  const [vaultSaveSuccess, setVaultSaveSuccess] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isUploadingThumb, setIsUploadingThumb] = useState<boolean>(false);
   const [draftSlugId] = useState<string>(() => Math.random().toString(36).slice(2, 10));
@@ -241,6 +247,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
   const cameraProcessorStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const resumableControllerRef = useRef<ResumableUploadController | null>(null);
+  const r2AbortRef = useRef<AbortController | null>(null);
   const activeVideoIdRef = useRef<string | null>(null);
   const uploadedObjectRef = useRef<{ objectPath: string; finalVideoId: string; fileRef: File } | null>(null);
   const publishingLockRef = useRef<boolean>(false);
@@ -410,9 +417,20 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         }
         resumableControllerRef.current = null;
       }
+      if (r2AbortRef.current) {
+        try {
+          r2AbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        r2AbortRef.current = null;
+      }
       activeVideoIdRef.current = null;
       uploadedObjectRef.current = null;
       setTranscoderWarning(null);
+      setStorageUnavailable(false);
+      setIsSavingToVault(false);
+      setVaultSaveSuccess(null);
       setActiveStep('details');
       setPublishTarget(defaultTarget);
       setSourceTab('gallery');
@@ -1183,6 +1201,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     setError(null);
+    setStorageUnavailable(false);
     setIsUploadingThumb(true);
     try {
       const permCheck = await checkUploadPermissions();
@@ -1190,27 +1209,42 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
         setError(permCheck.message || 'Sign in with a Firebase account to upload custom thumbnails.');
         return;
       }
-      if (!permCheck.storageReady) {
+      if (permCheck.storageReady) {
+        const uploaded = await uploadFileResumableInChunks({
+          file: imgFile,
+          videoId: activeVideoIdRef.current || draftSlugId,
+          folder: 'thumbnails',
+          visibility,
+        });
+        await verifyUploadedStorageObject(uploaded.objectPath);
+        const assetUrl = `/api/media/asset?path=${encodeURIComponent(uploaded.objectPath)}`;
+        setCustomThumbnailUrl(assetUrl);
+        setSelectedPoster(assetUrl);
+        setCustomThumbStoragePath(uploaded.objectPath);
+        setThumbStorageMode('cloud');
+      } else if (permCheck.activeStorageProvider === 'r2') {
+        const r2Thumb = await uploadFileToR2WithProgress({
+          file: imgFile,
+          folder: 'thumbnails',
+          itemId: activeVideoIdRef.current || draftSlugId,
+        });
+        if (!r2Thumb.publicUrl) {
+          throw new Error('Cloudflare R2 did not return a public thumbnail URL. Check R2_PUBLIC_BASE_URL.');
+        }
+        setCustomThumbnailUrl(r2Thumb.publicUrl);
+        setSelectedPoster(r2Thumb.publicUrl);
+        setCustomThumbStoragePath(undefined);
+        setThumbStorageMode('cloud');
+      } else {
+        setStorageUnavailable(true);
         setError(
           permCheck.message ||
-            `Cloud Storage bucket "${permCheck.bucketName || 'unconfigured'}" is not accessible. Keep an auto-captured thumbnail or save after enabling Firebase Storage.`
+            `Cloud Storage bucket "${permCheck.bucketName || 'unconfigured'}" is not enabled yet. Keep an auto-captured thumbnail, save your video to Local Vault, or publish via HTTPS Stream URL.`
         );
         return;
       }
-      const uploaded = await uploadFileResumableInChunks({
-        file: imgFile,
-        videoId: activeVideoIdRef.current || draftSlugId,
-        folder: 'thumbnails',
-        visibility,
-      });
-      await verifyUploadedStorageObject(uploaded.objectPath);
-      const assetUrl = `/api/media/asset?path=${encodeURIComponent(uploaded.objectPath)}`;
-      setCustomThumbnailUrl(assetUrl);
-      setSelectedPoster(assetUrl);
-      setCustomThumbStoragePath(uploaded.objectPath);
-      setThumbStorageMode('cloud');
     } catch (err: any) {
-      setError(err?.message || 'Failed to upload custom thumbnail image to Cloud Storage.');
+      setError(err?.message || 'Failed to upload custom thumbnail image to cloud storage.');
     } finally {
       setIsUploadingThumb(false);
     }
@@ -1280,11 +1314,58 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
       resumableControllerRef.current = null;
     }
+    if (r2AbortRef.current) {
+      try {
+        r2AbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      r2AbortRef.current = null;
+    }
     publishingLockRef.current = false;
     setIsPublishing(false);
     setUploadPhase('failed');
     setUploadSpeed('Upload canceled · Retry starts a fresh session');
     setError('Upload canceled. Click "Retry Upload" whenever you are ready.');
+  };
+
+  const handleSaveSelectedVideoToVault = async () => {
+    if (!file || isSavingToVault) return;
+    setError(null);
+    setIsSavingToVault(true);
+    try {
+      const saved = await saveVideoToLocalVault(file, {
+        title: title.trim() || cleanTitleFromFileName(file.name),
+        ownerUid: auth.currentUser?.uid || undefined,
+      });
+      setStorageUnavailable(false);
+      setUploadPhase('idle');
+      setUploadSpeed('Saved offline in Local Vault');
+      setVaultSaveSuccess(
+        `Saved "${saved.title}" to your on-device Local Vault (no server needed). Open Library → Local Vault anytime to play it offline.`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Could not save video to Local Vault on this device.');
+    } finally {
+      setIsSavingToVault(false);
+    }
+  };
+
+  const handleSwitchToHttpsUrl = () => {
+    setError(null);
+    setStorageUnavailable(false);
+    setVaultSaveSuccess(null);
+    setUploadPhase('idle');
+    setUploadSpeed('Enter an HTTPS video URL');
+    if (blobUrlRef.current && !publishedBlobUrlsRef.current.has(blobUrlRef.current)) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setFile(null);
+    setResolvedVideoUrl('');
+    setSourceType('url');
+    setSourceTab('url');
+    setActiveStep('details');
   };
 
   const handlePublish = async (e?: React.FormEvent) => {
@@ -1299,6 +1380,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     }
 
     setError(null);
+    setStorageUnavailable(false);
+    setVaultSaveSuccess(null);
     setTranscoderWarning(null);
     setPublishSuccessMessage(null);
 
@@ -1383,7 +1466,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
     publishingLockRef.current = true;
     setIsPublishing(true);
     setUploadPhase('validating');
-    setUploadSpeed('Checking Firebase permissions & Cloud Storage readiness...');
+    setUploadSpeed('Checking Firebase permissions & cloud storage readiness...');
 
     try {
       const permCheck = await checkUploadPermissions();
@@ -1397,20 +1480,55 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       }
 
       if (file) {
-        if (!permCheck.storageReady) {
+        if (!permCheck.storageReady && permCheck.activeStorageProvider === 'r2') {
+          setUploadPhase('uploading');
+          setTotalBytes(formatFileSize(file.size));
+          const r2StartTime = Date.now();
+          const controller = new AbortController();
+          r2AbortRef.current = controller;
+          try {
+            const r2Upload = await uploadFileToR2WithProgress({
+              file,
+              folder: publishTarget === 'reel' ? 'reels' : 'videos',
+              itemId: finalVideoId,
+              signal: controller.signal,
+              onProgress: (p) => {
+                setUploadProgress(Math.min(85, Math.round(p.pct * 0.85)));
+                setUploadedBytes(formatFileSize(p.bytesTransferred));
+                setTotalBytes(formatFileSize(p.totalBytes));
+                const elapsed = (Date.now() - r2StartTime) / 1000;
+                if (elapsed > 0.4 && p.bytesTransferred > 0) {
+                  const speedMBps = p.bytesTransferred / (1024 * 1024) / elapsed;
+                  setUploadSpeed(`R2 · ${speedMBps.toFixed(1)} MB/s`);
+                  const remaining = Math.max(0, p.totalBytes - p.bytesTransferred);
+                  const bps = p.bytesTransferred / elapsed;
+                  setEtaSeconds(bps > 0 ? Math.round(remaining / bps) : 0);
+                }
+              },
+            });
+            if (!r2Upload.publicUrl) {
+              throw new Error(
+                'Cloudflare R2 upload finished, but R2_PUBLIC_BASE_URL is not configured for public playback.'
+              );
+            }
+            effectiveUrl = r2Upload.publicUrl;
+          } finally {
+            if (r2AbortRef.current === controller) {
+              r2AbortRef.current = null;
+            }
+          }
+        } else if (!permCheck.storageReady) {
           publishingLockRef.current = false;
           setIsPublishing(false);
           setUploadPhase('failed');
-          setUploadSpeed('Cloud Storage bucket unavailable');
+          setStorageUnavailable(true);
+          setUploadSpeed('Cloud Storage not enabled yet · Use Local Vault or HTTPS URL');
           setError(
             permCheck.message ||
-              `Google Cloud Storage bucket "${permCheck.bucketName || 'unconfigured'}" is not accessible. Enable Firebase Storage or publish using an HTTPS Stream URL.`
+              `Cloud Storage bucket "${permCheck.bucketName || 'unconfigured'}" is not enabled in Firebase Console yet. Save to Local Vault (offline), publish via HTTPS Stream URL, or enable Firebase Storage / Cloudflare R2.`
           );
           return;
-        }
-
-        // Reuse already-verified object if previous publish failed only during metadata/transcoder step
-        if (
+        } else if (
           uploadedObjectRef.current &&
           uploadedObjectRef.current.fileRef === file &&
           uploadedObjectRef.current.finalVideoId === finalVideoId
@@ -1466,20 +1584,22 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
           };
         }
 
-        setUploadPhase('verifying');
-        setUploadProgress(88);
-        setUploadSpeed('Verifying uploaded object in Google Cloud Storage...');
+        if (uploadedSourcePath) {
+          setUploadPhase('verifying');
+          setUploadProgress(88);
+          setUploadSpeed('Verifying uploaded object in Google Cloud Storage...');
 
-        const verified = await verifyUploadedStorageObject(uploadedSourcePath);
-        if (!verified.exists || verified.sizeBytes <= 0) {
-          uploadedObjectRef.current = null;
-          throw new StreamingServiceError(
-            'Uploaded file could not be verified in Google Cloud Storage.',
-            'GCS_VERIFY_FAILED',
-            404
-          );
+          const verified = await verifyUploadedStorageObject(uploadedSourcePath);
+          if (!verified.exists || verified.sizeBytes <= 0) {
+            uploadedObjectRef.current = null;
+            throw new StreamingServiceError(
+              'Uploaded file could not be verified in Google Cloud Storage.',
+              'GCS_VERIFY_FAILED',
+              404
+            );
+          }
+          effectiveUrl = `/api/media/object/${encodeURIComponent(finalVideoId)}`;
         }
-        effectiveUrl = `/api/media/object/${encodeURIComponent(finalVideoId)}`;
       }
 
       if (!effectiveUrl || (!file && effectiveUrl.startsWith('blob:'))) {
@@ -1521,6 +1641,14 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
           await verifyUploadedStorageObject(uploadedThumb.objectPath);
           finalPoster = `/api/media/asset?path=${encodeURIComponent(uploadedThumb.objectPath)}`;
           uploadedThumbStoragePath = uploadedThumb.objectPath;
+        } else if (permCheck.activeStorageProvider === 'r2') {
+          const thumbFile = await dataUrlToFile(finalPoster, `${finalVideoId}_thumb.jpg`);
+          const r2Thumb = await uploadFileToR2WithProgress({
+            file: thumbFile,
+            folder: 'thumbnails',
+            itemId: finalVideoId,
+          });
+          finalPoster = r2Thumb.publicUrl || DEFAULT_THUMBS[0];
         } else {
           finalPoster = DEFAULT_THUMBS[0];
         }
@@ -1926,9 +2054,21 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
             )}
 
             {error && (
-              <div className="w-full max-w-2xl mb-4 flex items-center gap-2.5 rounded-xl bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400 border border-rose-500/25">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{error}</span>
+              <div className="w-full max-w-2xl mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400 border border-rose-500/25">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+                {storageUnavailable && (
+                  <button
+                    type="button"
+                    onClick={handleSwitchToHttpsUrl}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--ink)] text-[var(--bg)] px-3.5 py-1.5 text-xs font-semibold shrink-0 hover:opacity-90 cursor-pointer"
+                  >
+                    <LinkIcon className="h-3.5 w-3.5" />
+                    <span>Use HTTPS URL</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -2432,14 +2572,55 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                 </div>
               )}
 
+              {vaultSaveSuccess && (
+                <div className="mb-4 flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span className="font-medium">{vaultSaveSuccess}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="rounded-full bg-emerald-500 px-3.5 py-1 text-xs font-semibold text-black shrink-0 cursor-pointer"
+                  >
+                    Done
+                  </button>
+                </div>
+              )}
+
               {error && (
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400 border border-rose-500/25">
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     <AlertCircle className="h-4 w-4 shrink-0" />
                     <span>{error}</span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {uploadPhase === 'failed' && currentUser && auth.currentUser?.uid && (
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {storageUnavailable && file && (
+                      <button
+                        type="button"
+                        disabled={isSavingToVault}
+                        onClick={handleSaveSelectedVideoToVault}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 text-black px-3.5 py-1.5 text-xs font-bold hover:bg-emerald-400 disabled:opacity-60 cursor-pointer"
+                      >
+                        {isSavingToVault ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <HardDrive className="h-3.5 w-3.5" />
+                        )}
+                        <span>{isSavingToVault ? 'Saving…' : 'Save to Local Vault'}</span>
+                      </button>
+                    )}
+                    {storageUnavailable && (
+                      <button
+                        type="button"
+                        onClick={handleSwitchToHttpsUrl}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[var(--ink)] text-[var(--bg)] px-3.5 py-1.5 text-xs font-semibold hover:opacity-90 cursor-pointer"
+                      >
+                        <LinkIcon className="h-3.5 w-3.5" />
+                        <span>Use HTTPS Stream URL</span>
+                      </button>
+                    )}
+                    {!storageUnavailable && uploadPhase === 'failed' && currentUser && auth.currentUser?.uid && (
                       <button
                         type="button"
                         onClick={() => handlePublish()}

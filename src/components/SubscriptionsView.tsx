@@ -4,6 +4,13 @@ import { Channel, VideoItem, PlaylistItem } from '../types/video';
 import { VideoCard } from './VideoCard';
 import { EmptyState } from './EmptyState';
 import { formatSubscribers } from '../utils/formatters';
+import {
+  createDefaultRecommendationProfile,
+  rankFollowingFeed,
+  rankHomeFeed,
+  UserRecommendationProfile,
+  videoToRankable,
+} from '../services/recommendationService';
 
 interface SubscriptionsViewProps {
   subscribedChannels: Channel[];
@@ -17,6 +24,16 @@ interface SubscriptionsViewProps {
   watchLaterIds: string[];
   playlists?: PlaylistItem[];
   onAddToPlaylist?: (playlistId: string, videoId: string) => void;
+  recommendationProfile?: UserRecommendationProfile;
+  viewerUid?: string;
+  blockedChannelIds?: string[];
+  restrictedMode?: boolean;
+  onNotInterested?: (video: VideoItem) => void;
+  onShowLessLikeThis?: (video: VideoItem) => void;
+  onShowMoreLikeThis?: (video: VideoItem) => void;
+  onHideCreator?: (channelId: string) => void;
+  onBlockCreator?: (channelId: string) => void;
+  onReportVideo?: (video: VideoItem) => void;
 }
 
 const ChannelAvatar: React.FC<{ src?: string; name: string; sizeClass: string }> = ({
@@ -58,20 +75,34 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
   watchLaterIds,
   playlists = [],
   onAddToPlaylist,
+  recommendationProfile,
+  viewerUid,
+  blockedChannelIds = [],
+  restrictedMode = false,
+  onNotInterested,
+  onShowLessLikeThis,
+  onShowMoreLikeThis,
+  onHideCreator,
+  onBlockCreator,
+  onReportVideo,
 }) => {
   const [sortMode, setSortMode] = useState<'latest' | 'relevant'>('latest');
-  const subscribedIds = new Set(subscribedChannels.map((c) => c.id));
-  const rawSubVideos = videos.filter((v) => subscribedIds.has(v.channelId));
-  const subVideos = [...rawSubVideos].sort((a, b) => {
-    if (sortMode === 'relevant') {
-      const scoreA = (a.views || 0) + (a.likes || 0) * 12;
-      const scoreB = (b.views || 0) + (b.likes || 0) * 12;
-      if (scoreB !== scoreA) return scoreB - scoreA;
-    }
-    const tsA = typeof a.createdAt === 'number' ? a.createdAt : 0;
-    const tsB = typeof b.createdAt === 'number' ? b.createdAt : 0;
-    return tsB - tsA;
-  });
+  const subscribedIds = subscribedChannels.map((c) => c.id);
+  const subscribedSet = new Set(subscribedIds);
+  const activeProfile = recommendationProfile || createDefaultRecommendationProfile(viewerUid);
+  const rankOptions = {
+    profile: activeProfile,
+    viewerUid,
+    blockedCreatorIds: blockedChannelIds,
+    restrictedMode,
+  };
+  const rankableSubs = videos
+    .filter((v) => subscribedSet.has(v.channelId))
+    .map((v) => videoToRankable(v, channelsMap));
+  const subVideos =
+    sortMode === 'latest'
+      ? rankFollowingFeed(rankableSubs, subscribedIds, rankOptions).map((r) => r.item._video)
+      : rankHomeFeed(rankableSubs, { ...rankOptions, maxConsecutiveSameCreator: 3 }).map((r) => r.item._video);
 
   if (subscribedChannels.length === 0) {
     return (
@@ -207,6 +238,12 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
                 isWatchLater={watchLaterIds.includes(video.id)}
                 playlists={playlists}
                 onAddToPlaylist={onAddToPlaylist}
+                onNotInterested={onNotInterested}
+                onShowLessLikeThis={onShowLessLikeThis}
+                onShowMoreLikeThis={onShowMoreLikeThis}
+                onHideCreator={onHideCreator}
+                onBlockCreator={onBlockCreator}
+                onReportVideo={onReportVideo}
               />
             ))}
           </div>

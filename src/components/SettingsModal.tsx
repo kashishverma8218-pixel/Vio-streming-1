@@ -55,6 +55,12 @@ interface SettingsModalProps {
   blockedChannelIds?: string[];
   channelsMap?: Record<string, Channel>;
   onUnblockChannel?: (channelId: string) => void;
+  personalizationEnabled?: boolean;
+  onTogglePersonalization?: (enabled: boolean) => void;
+  hiddenCreatorIds?: string[];
+  onUnhideCreator?: (channelId: string) => void;
+  onClearRecommendationHistory?: () => void;
+  onResetPersonalization?: () => void;
   onDeleteAccount?: () => Promise<void>;
   initialTab?: 'account' | 'playback' | 'storage' | 'notifications' | 'privacy' | 'appearance';
 }
@@ -72,6 +78,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   blockedChannelIds = [],
   channelsMap = {},
   onUnblockChannel,
+  personalizationEnabled = true,
+  onTogglePersonalization,
+  hiddenCreatorIds = [],
+  onUnhideCreator,
+  onClearRecommendationHistory,
+  onResetPersonalization,
   onDeleteAccount,
   initialTab = 'account',
 }) => {
@@ -975,6 +987,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })}
                   </div>
                 )}
+              </div>
+
+              {/* Smart Recommendation Controls */}
+              <div className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--ink-faint)] space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-[var(--ink)]">Personalized Recommendations</div>
+                    <div className="text-[11px] text-[var(--ink-medium)]">
+                      Tune Home, Reels, and Explore feeds using your watch completion, likes, and interests
+                    </div>
+                  </div>
+                  {onTogglePersonalization && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onTogglePersonalization(!personalizationEnabled);
+                        showSavedBadge(
+                          !personalizationEnabled
+                            ? 'Personalization enabled'
+                            : 'Personalization paused'
+                        );
+                      }}
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
+                        personalizationEnabled ? 'bg-[#155EEF]' : 'bg-[var(--ink-faint)]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          personalizationEnabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  )}
+                </div>
+
+                {hiddenCreatorIds.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-[var(--ink-faint)]">
+                    <div className="text-[11px] font-bold text-[var(--ink-medium)]">
+                      Hidden Creators ({hiddenCreatorIds.length})
+                    </div>
+                    {hiddenCreatorIds.map((chId) => {
+                      const ch = channelsMap[chId];
+                      return (
+                        <div
+                          key={chId}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--ink-faint)] bg-[var(--surface)] px-3 py-1.5 text-xs"
+                        >
+                          <span className="font-medium text-[var(--ink)] truncate">
+                            {ch?.name || chId}
+                          </span>
+                          {onUnhideCreator && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUnhideCreator(chId);
+                                showSavedBadge('Creator unhidden');
+                              }}
+                              className="text-[11px] font-bold text-[#155EEF] dark:text-[#00CFE8] hover:underline shrink-0 cursor-pointer"
+                            >
+                              Unhide
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {onClearRecommendationHistory && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearRecommendationHistory();
+                        showSavedBadge('Recommendation history cleared');
+                      }}
+                      className="min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--ink-faint)] text-xs font-semibold text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-[var(--ink-medium)]" />
+                      Clear Recommendation History
+                    </button>
+                  )}
+                  {onResetPersonalization && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onResetPersonalization();
+                        showSavedBadge('Personalization reset');
+                      }}
+                      className="min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-500/40 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      Reset Personalization
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Privacy Policy & Terms Links */}
