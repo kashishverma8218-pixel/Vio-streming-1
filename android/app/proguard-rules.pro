@@ -18,10 +18,14 @@
 
 # MainActivity and Capacitor bridge / plugins
 -keep class com.viostreaming.app.MainActivity { *; }
+-keep class com.viostreaming.app.ScreenSharePlugin { *; }
+-keep class com.viostreaming.app.ScreenShareService { *; }
 -keep class com.getcapacitor.** { *; }
 -keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
 -keepclassmembers class * {
     @com.getcapacitor.PluginMethod public <methods>;
+    @com.getcapacitor.annotation.ActivityCallback <methods>;
+    @com.getcapacitor.annotation.ActivityCallback private <methods>;
     @android.webkit.JavascriptInterface <methods>;
 }
 

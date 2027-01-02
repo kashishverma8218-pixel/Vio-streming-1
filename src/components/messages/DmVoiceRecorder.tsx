@@ -278,9 +278,14 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
       streamRef.current = acquiredStream;
 
       const mimeType = pickSupportedAudioMime();
-      const recorder = mimeType
-        ? new MediaRecorder(acquiredStream, { mimeType })
-        : new MediaRecorder(acquiredStream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(acquiredStream, { mimeType })
+          : new MediaRecorder(acquiredStream);
+      } catch {
+        recorder = new MediaRecorder(acquiredStream);
+      }
       recorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {

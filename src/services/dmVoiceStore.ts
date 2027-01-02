@@ -11,6 +11,8 @@ export interface PendingVoiceDraft {
   lastError: string;
 }
 
+export type VoiceDraftPersistTarget = 'indexeddb' | 'memory';
+
 const DB_NAME = 'vio_dm_voice_drafts_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'drafts';
@@ -43,7 +45,11 @@ function openVoiceDb(): Promise<IDBDatabase> {
   });
 }
 
-type StoredVoiceDraft = PendingVoiceDraft & { storageKey: string };
+type StoredVoiceDraft = Omit<PendingVoiceDraft, 'blob'> & {
+  storageKey: string;
+  audioBytes?: ArrayBuffer;
+  blob?: Blob;
+};
 
 export function normalizeVoiceDurationSec(rawDuration: number | null | undefined, elapsedSec: number): number {
   if (typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0) {
@@ -55,24 +61,38 @@ export function normalizeVoiceDurationSec(rawDuration: number | null | undefined
   return 1;
 }
 
-export async function savePendingVoiceDraft(draft: PendingVoiceDraft): Promise<void> {
+/**
+ * Persists a failed/pending voice recording scoped strictly to (ownerUid, conversationId, clientId).
+ * Stores raw ArrayBuffer bytes in IndexedDB (instead of fragile Blob objects) so Android 12–15
+ * WebViews recover recordings reliably across full app restarts.
+ */
+export async function savePendingVoiceDraft(draft: PendingVoiceDraft): Promise<VoiceDraftPersistTarget> {
   if (!draft.ownerUid || !draft.conversationId || !draft.clientId || !draft.blob || draft.blob.size <= 0) {
-    return;
+    return 'memory';
   }
   const storageKey = makeKey(draft.ownerUid, draft.conversationId, draft.clientId);
-  const record: StoredVoiceDraft = {
-    ...draft,
-    sizeBytes: draft.blob.size,
-    storageKey,
-  };
 
   if (!hasIndexedDb()) {
     memoryDrafts.set(storageKey, draft);
     pruneMemoryDrafts(draft.ownerUid);
-    return;
+    return 'memory';
   }
 
   try {
+    const audioBytes = await draft.blob.arrayBuffer();
+    const record: StoredVoiceDraft = {
+      clientId: draft.clientId,
+      ownerUid: draft.ownerUid,
+      conversationId: draft.conversationId,
+      mimeType: draft.mimeType || draft.blob.type || 'audio/webm',
+      durationSec: normalizeVoiceDurationSec(draft.durationSec, 1),
+      sizeBytes: audioBytes.byteLength,
+      createdAt: draft.createdAt,
+      attempts: draft.attempts,
+      lastError: draft.lastError,
+      storageKey,
+      audioBytes,
+    };
     const db = await openVoiceDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
@@ -82,10 +102,37 @@ export async function savePendingVoiceDraft(draft: PendingVoiceDraft): Promise<v
     });
     db.close();
     await pruneIdbDrafts(draft.ownerUid);
+    // Remove stale in-memory fallback copy now that IndexedDB succeeded
+    memoryDrafts.delete(storageKey);
+    return 'indexeddb';
   } catch {
     memoryDrafts.set(storageKey, draft);
     pruneMemoryDrafts(draft.ownerUid);
+    return 'memory';
   }
+}
+
+function hydrateDraft(row: StoredVoiceDraft): PendingVoiceDraft | null {
+  const mime = (row.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  let blob: Blob | null = null;
+  if (row.audioBytes && row.audioBytes.byteLength > 0) {
+    blob = new Blob([row.audioBytes], { type: mime });
+  } else if (row.blob && row.blob.size > 0) {
+    blob = row.blob;
+  }
+  if (!blob || blob.size <= 0) return null;
+  return {
+    clientId: row.clientId,
+    ownerUid: row.ownerUid,
+    conversationId: row.conversationId,
+    blob,
+    mimeType: mime,
+    durationSec: normalizeVoiceDurationSec(row.durationSec, 1),
+    sizeBytes: blob.size,
+    createdAt: row.createdAt,
+    attempts: row.attempts,
+    lastError: row.lastError,
+  };
 }
 
 export async function listPendingVoiceDrafts(
@@ -110,8 +157,12 @@ export async function listPendingVoiceDrafts(
       req.onerror = () => reject(req.error || new Error('Could not read pending voice drafts.'));
     });
     db.close();
-    const results: PendingVoiceDraft[] = rows.map(({ storageKey: _k, ...rest }) => rest);
-    // Include any in-memory fallback drafts saved during quota errors
+    const results: PendingVoiceDraft[] = [];
+    for (const row of rows) {
+      if (row.ownerUid !== ownerUid || row.conversationId !== conversationId) continue;
+      const hydrated = hydrateDraft(row);
+      if (hydrated) results.push(hydrated);
+    }
     for (const mem of memoryDrafts.values()) {
       if (
         mem.ownerUid === ownerUid &&
@@ -130,7 +181,7 @@ export async function listPendingVoiceDrafts(
 }
 
 /**
- * Deletes a pending voice draft ONLY after upload + Firestore message creation succeed
+ * Deletes a pending voice draft ONLY after upload + Firestore message creation are confirmed
  * or when the user explicitly taps Discard.
  */
 export async function deletePendingVoiceDraft(
@@ -154,6 +205,35 @@ export async function deletePendingVoiceDraft(
     db.close();
   } catch {
     // ignore cleanup failure
+  }
+}
+
+export async function clearOwnerVoiceDrafts(ownerUid: string): Promise<void> {
+  if (!ownerUid) return;
+  for (const [key, val] of memoryDrafts.entries()) {
+    if (val.ownerUid === ownerUid) memoryDrafts.delete(key);
+  }
+  if (!hasIndexedDb()) return;
+  try {
+    const db = await openVoiceDb();
+    const rows = await new Promise<StoredVoiceDraft[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).index('by_owner').getAll(ownerUid);
+      req.onsuccess = () => resolve((req.result as StoredVoiceDraft[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    if (rows.length > 0) {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const item of rows) store.delete(item.storageKey);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    }
+    db.close();
+  } catch {
+    // ignore
   }
 }
 

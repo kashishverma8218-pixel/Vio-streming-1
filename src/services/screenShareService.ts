@@ -373,28 +373,62 @@ async function startNativeAndroidScreenShareSession(options?: {
   };
 
   try {
-    frameHandle = await nativePlugin.addListener('screenFrame', (frame) => {
+    const drawFrame = async (frame: ScreenFramePayload) => {
       if (stopped || drawing || !frame?.dataUrl) return;
       if (!frame.dataUrl.startsWith('data:image/jpeg;base64,')) return;
       drawing = true;
-      const img = new Image();
-      img.onload = () => {
-        if (!stopped) {
-          const w = Math.max(2, frame.width || img.naturalWidth || canvas.width);
-          const h = Math.max(2, frame.height || img.naturalHeight || canvas.height);
-          // Handle orientation/rotation changes cleanly by resizing canvas only when changed.
-          if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
+      try {
+        const w = Math.max(2, frame.width || canvas.width);
+        const h = Math.max(2, frame.height || canvas.height);
+
+        if (typeof createImageBitmap === 'function' && typeof atob === 'function') {
+          const base64 = frame.dataUrl.slice('data:image/jpeg;base64,'.length);
+          const binary = atob(base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+          try {
+            if (!stopped) {
+              const targetW = Math.max(2, frame.width || bitmap.width || w);
+              const targetH = Math.max(2, frame.height || bitmap.height || h);
+              if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+              }
+              ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+            }
+          } finally {
+            bitmap.close();
           }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          return;
         }
+
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            if (!stopped) {
+              const targetW = Math.max(2, frame.width || img.naturalWidth || w);
+              const targetH = Math.max(2, frame.height || img.naturalHeight || h);
+              if (canvas.width !== targetW || canvas.height !== targetH) {
+                canvas.width = targetW;
+                canvas.height = targetH;
+              }
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            }
+            resolve();
+          };
+          img.onerror = () => resolve();
+          img.src = frame.dataUrl;
+        });
+      } catch {
+        // Ignore single corrupt frame without tearing down active call
+      } finally {
         drawing = false;
-      };
-      img.onerror = () => {
-        drawing = false;
-      };
-      img.src = frame.dataUrl;
+      }
+    };
+
+    frameHandle = await nativePlugin.addListener('screenFrame', (frame) => {
+      void drawFrame(frame);
     });
 
     stopHandle = await nativePlugin.addListener('screenShareStopped', (info) => {
@@ -402,10 +436,10 @@ async function startNativeAndroidScreenShareSession(options?: {
     });
 
     const result = await nativePlugin.startScreenShare({
-      maxWidth: options?.maxWidth ?? 720,
-      maxHeight: options?.maxHeight ?? 1280,
+      maxWidth: options?.maxWidth ?? 640,
+      maxHeight: options?.maxHeight ?? 960,
       fps,
-      quality: 60,
+      quality: 55,
     });
 
     if (!result?.started || !track) {

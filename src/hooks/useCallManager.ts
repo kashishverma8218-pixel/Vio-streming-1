@@ -336,6 +336,21 @@ export function useCallManager({
     return () => window.clearInterval(timer);
   }, [activeCall?.phase, activeCall?.callId]);
 
+  // Trigger ICE restart hint when network returns (e.g. Wi-Fi <-> mobile data switch)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!activeCall || (activeCall.phase !== 'connected' && activeCall.phase !== 'reconnecting')) {
+      return;
+    }
+    const handleOnline = () => {
+      controllerRef.current?.attemptIceRestart();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [activeCall?.phase, activeCall?.callId]);
+
   // Clean up media & listeners on app unmount
   useEffect(() => {
     return () => {

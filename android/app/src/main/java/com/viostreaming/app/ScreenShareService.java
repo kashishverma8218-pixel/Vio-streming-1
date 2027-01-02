@@ -9,6 +9,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
@@ -32,8 +33,18 @@ import java.nio.ByteBuffer;
 
 /**
  * Android 12–15 compliant foreground service for live DM call screen sharing.
- * Uses MediaProjection + VirtualDisplay + ImageReader only after explicit user consent
- * from MediaProjectionManager.createScreenCaptureIntent().
+ *
+ * Pipeline optimizations over naive per-frame allocations:
+ *  - Reuses Bitmap and ByteArrayOutputStream buffers across frames to cut GC churn.
+ *  - Skips unchanged/static frames via sampled pixel hashing (with 1.5s keepalive)
+ *    to reduce CPU, battery drain, and Capacitor bridge serialization load.
+ *  - Adapts capture interval upward if JPEG encoding exceeds 60ms on slower devices.
+ *  - Dynamically resizes VirtualDisplay + ImageReader on device orientation changes.
+ *  - Uses stopService() in requestStop() to avoid Android 8–15 background start exceptions.
+ *
+ * NOTE: Because this Capacitor WebView app has no native org.webrtc VideoCapturer SDK,
+ * frames still cross into JS WebRTC via Capacitor events. True zero-copy hardware encoding
+ * would require migrating WebRTC media transport to a native Android WebRTC SDK.
  */
 public class ScreenShareService extends Service {
     public static final String ACTION_START = "com.viostreaming.app.action.SCREEN_SHARE_START";
@@ -48,6 +59,7 @@ public class ScreenShareService extends Service {
 
     private static final String CHANNEL_ID = "vio_screen_share";
     private static final int NOTIFICATION_ID = 4901;
+    private static final long KEEPALIVE_FRAME_INTERVAL_MS = 1500L;
 
     public interface FrameListener {
         void onFrame(String dataUrl, int width, int height, long timestampMs);
@@ -66,13 +78,23 @@ public class ScreenShareService extends Service {
     private HandlerThread captureThread;
     private Handler captureHandler;
 
-    private int captureWidth = 720;
-    private int captureHeight = 1280;
+    private Bitmap reusableRawBitmap;
+    private Bitmap reusableCroppedBitmap;
+    private int[] reusableRowBuf;
+    private final ByteArrayOutputStream reusableBaos = new ByteArrayOutputStream(64 * 1024);
+
+    private int requestedMaxWidth = 640;
+    private int requestedMaxHeight = 960;
+    private int captureWidth = 640;
+    private int captureHeight = 960;
     private int densityDpi = DisplayMetrics.DENSITY_DEFAULT;
-    private long minFrameIntervalMs = 125L;
-    private int jpegQuality = 60;
+    private long baseFrameIntervalMs = 125L;
+    private long effectiveFrameIntervalMs = 125L;
+    private int jpegQuality = 55;
     private long lastFrameSentMs = 0L;
-    private boolean stopping = false;
+    private long lastFrameHash = 0L;
+    private boolean hasLastFrameHash = false;
+    private volatile boolean stopping = false;
 
     public static void setListener(@Nullable FrameListener listener) {
         activeListener = listener;
@@ -82,12 +104,15 @@ public class ScreenShareService extends Service {
         return running;
     }
 
+    /**
+     * Always uses stopService() instead of startService() so stopping from onDestroy()
+     * or background callbacks never throws IllegalStateException on Android 8–15.
+     */
     public static void requestStop(Context context) {
         if (context == null) return;
         try {
             Intent stopIntent = new Intent(context, ScreenShareService.class);
-            stopIntent.setAction(ACTION_STOP);
-            context.startService(stopIntent);
+            context.stopService(stopIntent);
         } catch (Exception ignored) {
             // Service may already be stopped
         }
@@ -111,14 +136,23 @@ public class ScreenShareService extends Service {
             return START_NOT_STICKY;
         }
 
+        // Prevent leaking an existing MediaProjection if ACTION_START is delivered twice.
+        if (running || mediaProjection != null) {
+            stopCapture("restarted");
+        }
+
         stopping = false;
+        hasLastFrameHash = false;
+        lastFrameSentMs = 0L;
+
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED);
         Intent resultData = getParcelableIntentExtra(intent, EXTRA_RESULT_DATA);
-        int maxWidth = Math.max(240, Math.min(1280, intent.getIntExtra(EXTRA_MAX_WIDTH, 720)));
-        int maxHeight = Math.max(240, Math.min(1280, intent.getIntExtra(EXTRA_MAX_HEIGHT, 1280)));
+        requestedMaxWidth = Math.max(240, Math.min(1280, intent.getIntExtra(EXTRA_MAX_WIDTH, 640)));
+        requestedMaxHeight = Math.max(240, Math.min(1280, intent.getIntExtra(EXTRA_MAX_HEIGHT, 960)));
         int fps = Math.max(4, Math.min(15, intent.getIntExtra(EXTRA_FPS, 8)));
-        jpegQuality = Math.max(30, Math.min(85, intent.getIntExtra(EXTRA_QUALITY, 60)));
-        minFrameIntervalMs = 1000L / fps;
+        jpegQuality = Math.max(30, Math.min(80, intent.getIntExtra(EXTRA_QUALITY, 55)));
+        baseFrameIntervalMs = 1000L / fps;
+        effectiveFrameIntervalMs = baseFrameIntervalMs;
 
         if (resultCode != Activity.RESULT_OK || resultData == null) {
             notifyError("Screen capture permission was not granted.");
@@ -126,7 +160,7 @@ public class ScreenShareService extends Service {
             return START_NOT_STICKY;
         }
 
-        // Android 14+ requires startForeground with mediaProjection type BEFORE getMediaProjection().
+        // Android 14+ (API 34+) requires startForeground with mediaProjection type BEFORE getMediaProjection().
         try {
             Notification notification = buildNotification();
             int fgsType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -139,11 +173,52 @@ public class ScreenShareService extends Service {
             return START_NOT_STICKY;
         }
 
-        startCapture(resultCode, resultData, maxWidth, maxHeight);
+        startCapture(resultCode, resultData);
         return START_NOT_STICKY;
     }
 
-    private void startCapture(int resultCode, Intent resultData, int maxWidth, int maxHeight) {
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (!running || stopping || virtualDisplay == null || captureHandler == null) return;
+        captureHandler.post(this::handleDisplayResize);
+    }
+
+    private void handleDisplayResize() {
+        if (!running || stopping || virtualDisplay == null || mediaProjection == null) return;
+        int prevW = captureWidth;
+        int prevH = captureHeight;
+        computeScaledDimensions(requestedMaxWidth, requestedMaxHeight);
+        if (captureWidth == prevW && captureHeight == prevH) return;
+
+        try {
+            ImageReader oldReader = imageReader;
+            ImageReader nextReader = ImageReader.newInstance(
+                captureWidth,
+                captureHeight,
+                PixelFormat.RGBA_8888,
+                2
+            );
+            nextReader.setOnImageAvailableListener(this::handleImageAvailable, captureHandler);
+            virtualDisplay.resize(captureWidth, captureHeight, densityDpi);
+            virtualDisplay.setSurface(nextReader.getSurface());
+            imageReader = nextReader;
+            hasLastFrameHash = false;
+            releaseReusableBitmaps();
+            if (oldReader != null) {
+                try {
+                    oldReader.setOnImageAvailableListener(null, null);
+                    oldReader.close();
+                } catch (Exception ignored) {
+                    // ignore
+                }
+            }
+        } catch (Exception ignored) {
+            // Keep existing capture surface if runtime resize fails on an OEM ROM
+        }
+    }
+
+    private void startCapture(int resultCode, Intent resultData) {
         releaseCaptureResources();
         try {
             MediaProjectionManager manager =
@@ -176,7 +251,7 @@ public class ScreenShareService extends Service {
             };
             mediaProjection.registerCallback(projectionCallback, captureHandler);
 
-            computeScaledDimensions(maxWidth, maxHeight);
+            computeScaledDimensions(requestedMaxWidth, requestedMaxHeight);
 
             imageReader = ImageReader.newInstance(
                 captureWidth,
@@ -207,13 +282,13 @@ public class ScreenShareService extends Service {
             stopCapture("security_error");
             stopSelf();
         } catch (Exception e) {
-            notifyError("Failed to start screen capture: " + e.getMessage());
+            notifyError("Failed to start screen capture.");
             stopCapture("start_failed");
             stopSelf();
         }
     }
 
-    private void computeScaledDimensions(int maxWidth, int maxHeight) {
+    private void computeScaledDimensions(int maxW, int maxH) {
         DisplayMetrics metrics = new DisplayMetrics();
         WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         if (wm != null) {
@@ -234,23 +309,36 @@ public class ScreenShareService extends Service {
         int srcH = Math.max(2, metrics.heightPixels);
         densityDpi = Math.max(DisplayMetrics.DENSITY_LOW, metrics.densityDpi);
 
-        float scale = Math.min(1f, Math.min((float) maxWidth / srcW, (float) maxHeight / srcH));
+        // Swap max bounds automatically in landscape so aspect ratio stays crisp.
+        boolean isLandscape = srcW > srcH;
+        int targetMaxW = isLandscape ? Math.max(maxW, maxH) : Math.min(maxW, maxH);
+        int targetMaxH = isLandscape ? Math.min(maxW, maxH) : Math.max(maxW, maxH);
+
+        float scale = Math.min(1f, Math.min((float) targetMaxW / srcW, (float) targetMaxH / srcH));
         // Keep even dimensions for broad video encoder compatibility.
         captureWidth = Math.max(2, (Math.round(srcW * scale) / 2) * 2);
         captureHeight = Math.max(2, (Math.round(srcH * scale) / 2) * 2);
     }
 
+    private long computeSampledFrameHash(ByteBuffer buffer, int capacity) {
+        long hash = 1125899906842597L;
+        if (capacity <= 0) return hash;
+        int step = Math.max(4, (capacity / 64) & ~3);
+        for (int i = 0; i < capacity; i += step) {
+            hash = 31L * hash + (buffer.get(i) & 0xff);
+        }
+        return hash;
+    }
+
     private void handleImageAvailable(ImageReader reader) {
         if (stopping) return;
         Image image = null;
-        Bitmap rawBitmap = null;
-        Bitmap croppedBitmap = null;
         try {
             image = reader.acquireLatestImage();
             if (image == null) return;
 
             long now = System.currentTimeMillis();
-            if (now - lastFrameSentMs < minFrameIntervalMs) {
+            if (now - lastFrameSentMs < effectiveFrameIntervalMs) {
                 return;
             }
             FrameListener listener = activeListener;
@@ -261,38 +349,72 @@ public class ScreenShareService extends Service {
             Image.Plane[] planes = image.getPlanes();
             if (planes == null || planes.length == 0) return;
             ByteBuffer buffer = planes[0].getBuffer();
+            int width = image.getWidth();
+            int height = image.getHeight();
             int pixelStride = planes[0].getPixelStride();
             int rowStride = planes[0].getRowStride();
-            int rowPadding = rowStride - pixelStride * image.getWidth();
-            int bitmapWidth = image.getWidth() + (pixelStride > 0 ? rowPadding / pixelStride : 0);
 
-            rawBitmap = Bitmap.createBitmap(
-                Math.max(image.getWidth(), bitmapWidth),
-                image.getHeight(),
-                Bitmap.Config.ARGB_8888
-            );
-            rawBitmap.copyPixelsFromBuffer(buffer);
-
-            Bitmap output = rawBitmap;
-            if (rawBitmap.getWidth() != image.getWidth()) {
-                croppedBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, image.getWidth(), image.getHeight());
-                output = croppedBitmap;
+            // Skip sending identical static screen frames unless keepalive window elapsed.
+            long frameHash = computeSampledFrameHash(buffer, buffer.remaining());
+            if (hasLastFrameHash && frameHash == lastFrameHash && (now - lastFrameSentMs) < KEEPALIVE_FRAME_INTERVAL_MS) {
+                return;
             }
 
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            output.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos);
-            String base64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            long encodeStartMs = System.currentTimeMillis();
+            buffer.rewind();
+            int rowPadding = rowStride - pixelStride * width;
+            int bitmapWidth = Math.max(width, width + (pixelStride > 0 ? rowPadding / pixelStride : 0));
+
+            if (reusableRawBitmap == null
+                || reusableRawBitmap.isRecycled()
+                || reusableRawBitmap.getWidth() != bitmapWidth
+                || reusableRawBitmap.getHeight() != height) {
+                if (reusableRawBitmap != null && !reusableRawBitmap.isRecycled()) {
+                    reusableRawBitmap.recycle();
+                }
+                reusableRawBitmap = Bitmap.createBitmap(bitmapWidth, height, Bitmap.Config.ARGB_8888);
+            }
+            reusableRawBitmap.copyPixelsFromBuffer(buffer);
+
+            Bitmap output = reusableRawBitmap;
+            if (bitmapWidth != width) {
+                if (reusableCroppedBitmap == null
+                    || reusableCroppedBitmap.isRecycled()
+                    || reusableCroppedBitmap.getWidth() != width
+                    || reusableCroppedBitmap.getHeight() != height) {
+                    if (reusableCroppedBitmap != null && !reusableCroppedBitmap.isRecycled()) {
+                        reusableCroppedBitmap.recycle();
+                    }
+                    reusableCroppedBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                }
+                int needed = width * height;
+                if (reusableRowBuf == null || reusableRowBuf.length != needed) {
+                    reusableRowBuf = new int[needed];
+                }
+                reusableRawBitmap.getPixels(reusableRowBuf, 0, width, 0, 0, width, height);
+                reusableCroppedBitmap.setPixels(reusableRowBuf, 0, width, 0, 0, width, height);
+                output = reusableCroppedBitmap;
+            }
+
+            reusableBaos.reset();
+            output.compress(Bitmap.CompressFormat.JPEG, jpegQuality, reusableBaos);
+            String base64 = Base64.encodeToString(reusableBaos.toByteArray(), Base64.NO_WRAP);
+
+            long encodeDurationMs = System.currentTimeMillis() - encodeStartMs;
+            // Adaptive pacing: back off gently on lower-end CPUs to prevent UI jank & overheating.
+            if (encodeDurationMs > 60L) {
+                effectiveFrameIntervalMs = Math.min(333L, Math.max(baseFrameIntervalMs, encodeDurationMs * 2L));
+            } else {
+                effectiveFrameIntervalMs = baseFrameIntervalMs;
+            }
+
+            lastFrameHash = frameHash;
+            hasLastFrameHash = true;
             lastFrameSentMs = now;
-            listener.onFrame("data:image/jpeg;base64," + base64, image.getWidth(), image.getHeight(), now);
+            listener.onFrame("data:image/jpeg;base64," + base64, width, height, now);
         } catch (Exception ignored) {
             // Skip malformed frame without crashing the active call
         } finally {
-            if (croppedBitmap != null && !croppedBitmap.isRecycled()) {
-                croppedBitmap.recycle();
-            }
-            if (rawBitmap != null && !rawBitmap.isRecycled()) {
-                rawBitmap.recycle();
-            }
             if (image != null) {
                 try {
                     image.close();
@@ -301,6 +423,18 @@ public class ScreenShareService extends Service {
                 }
             }
         }
+    }
+
+    private void releaseReusableBitmaps() {
+        if (reusableCroppedBitmap != null && !reusableCroppedBitmap.isRecycled()) {
+            reusableCroppedBitmap.recycle();
+        }
+        reusableCroppedBitmap = null;
+        if (reusableRawBitmap != null && !reusableRawBitmap.isRecycled()) {
+            reusableRawBitmap.recycle();
+        }
+        reusableRawBitmap = null;
+        reusableRowBuf = null;
     }
 
     private void stopCapture(String reason) {
@@ -356,6 +490,8 @@ public class ScreenShareService extends Service {
             mediaProjection = null;
             projectionCallback = null;
         }
+        releaseReusableBitmaps();
+        reusableBaos.reset();
         if (captureThread != null) {
             try {
                 captureThread.quitSafely();
@@ -419,6 +555,13 @@ public class ScreenShareService extends Service {
             return source.getParcelableExtra(key, Intent.class);
         }
         return source.getParcelableExtra(key);
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopCapture("task_removed");
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override

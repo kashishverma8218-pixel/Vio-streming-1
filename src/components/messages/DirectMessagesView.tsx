@@ -24,6 +24,7 @@ import {
   WifiOff,
   Sparkles,
   Play,
+  Pause,
   AlertCircle,
   Phone,
   PhoneIncoming,
@@ -375,6 +376,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [voiceUploadProgress, setVoiceUploadProgress] = useState<number | null>(null);
   const [pendingVoiceDrafts, setPendingVoiceDrafts] = useState<PendingVoiceDraft[]>([]);
   const [retryingVoiceDraftId, setRetryingVoiceDraftId] = useState<string | null>(null);
+  const [playingVoiceDraftId, setPlayingVoiceDraftId] = useState<string | null>(null);
+  const inFlightVoiceIdsRef = useRef<Set<string>>(new Set());
+  const draftAudioRef = useRef<HTMLAudioElement | null>(null);
+  const draftAudioUrlRef = useRef<string | null>(null);
 
   // VisualViewport height for Android soft keyboard adaptation
   const [viewportMetrics, setViewportMetrics] = useState<{
@@ -1579,8 +1584,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       }
       const effectiveClientId =
         clientId || `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      if (inFlightVoiceIdsRef.current.has(effectiveClientId)) {
+        return { ok: false, error: 'Upload already in progress for this voice note.', retryable: false };
+      }
       const cleanMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-      const persistDraft = async (lastError: string) => {
+      const persistDraft = async (lastError: string): Promise<'indexeddb' | 'memory'> => {
         const existing = pendingVoiceDrafts.find((d) => d.clientId === effectiveClientId);
         const draft: PendingVoiceDraft = {
           clientId: effectiveClientId,
@@ -1594,20 +1602,26 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           attempts: (existing?.attempts ?? 0) + 1,
           lastError,
         };
-        await savePendingVoiceDraft(draft);
+        const target = await savePendingVoiceDraft(draft);
         setPendingVoiceDrafts((prev) => [
           draft,
           ...prev.filter((d) => d.clientId !== effectiveClientId),
         ]);
+        return target;
       };
 
       const onlineNow = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
       if (!onlineNow) {
+        const target = await persistDraft(
+          'Voice messages need an internet connection to upload.'
+        );
         const msg =
-          'Voice messages need an internet connection to upload. Your recording is saved locally to retry later.';
-        await persistDraft(msg);
+          target === 'indexeddb'
+            ? 'Offline — recording saved on this device to retry when back online.'
+            : 'Offline — recording kept temporarily in memory while this chat stays open.';
         return { ok: false, error: msg, retryable: true };
       }
+      inFlightVoiceIdsRef.current.add(effectiveClientId);
       setVoiceUploadProgress(0);
       try {
         const ext = cleanMime.includes('mp4')
@@ -1626,7 +1640,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           file: audioFile,
           onProgress: (pct) => setVoiceUploadProgress(pct),
         });
-        await executeSend({
+        const sendOutcome = await executeSend({
           type: 'audio',
           text: '',
           mediaUrl: uploaded.downloadUrl,
@@ -1637,17 +1651,26 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           audioDurationSec: Math.max(1, Math.round(durationSec)),
           retryClientId: effectiveClientId,
         });
-        // Delete local pending recording ONLY after confirmed upload + Firestore message send.
-        await deletePendingVoiceDraft(currentUser.uid, selectedConv.id, effectiveClientId);
-        setPendingVoiceDrafts((prev) => prev.filter((d) => d.clientId !== effectiveClientId));
-        showToast('Voice message sent.');
-        return { ok: true };
+        // Delete local pending recording ONLY after confirmed remote upload AND confirmed Firestore send.
+        if (sendOutcome === 'sent') {
+          await deletePendingVoiceDraft(currentUser.uid, selectedConv.id, effectiveClientId);
+          setPendingVoiceDrafts((prev) => prev.filter((d) => d.clientId !== effectiveClientId));
+          showToast('Voice message sent.');
+          return { ok: true };
+        }
+        const msg =
+          sendOutcome === 'queued'
+            ? 'Upload succeeded, message queued for delivery. Local copy kept until confirmed.'
+            : 'Message could not be delivered yet. Your recording is kept safely to retry.';
+        await persistDraft(msg);
+        return { ok: false, error: msg, retryable: true };
       } catch (err) {
         const detail = classifyDmStorageErrorDetail(err, 'audio', { isOnline: onlineNow });
         await persistDraft(detail.message);
         showToast(detail.message, 'error');
         return { ok: false, error: detail.message, retryable: detail.retryable };
       } finally {
+        inFlightVoiceIdsRef.current.delete(effectiveClientId);
         setVoiceUploadProgress(null);
       }
     },
@@ -1655,8 +1678,22 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     [selectedConv, currentUser?.uid, isOnline, showToast, pendingVoiceDrafts]
   );
 
+  const stopPendingVoicePreview = useCallback(() => {
+    if (draftAudioRef.current) {
+      draftAudioRef.current.pause();
+      draftAudioRef.current.src = '';
+      draftAudioRef.current = null;
+    }
+    if (draftAudioUrlRef.current) {
+      URL.revokeObjectURL(draftAudioUrlRef.current);
+      draftAudioUrlRef.current = null;
+    }
+    setPlayingVoiceDraftId(null);
+  }, []);
+
   // Restore any failed/pending local voice recordings when switching conversations.
   useEffect(() => {
+    stopPendingVoicePreview();
     const uid = currentUser?.uid;
     const convId = selectedConvId;
     if (!uid || !convId) {
@@ -1669,16 +1706,50 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     });
     return () => {
       active = false;
+      stopPendingVoicePreview();
     };
-  }, [currentUser?.uid, selectedConvId]);
+  }, [currentUser?.uid, selectedConvId, stopPendingVoicePreview]);
+
+  const handleTogglePlayPendingVoiceDraft = useCallback(
+    (draft: PendingVoiceDraft) => {
+      if (playingVoiceDraftId === draft.clientId) {
+        stopPendingVoicePreview();
+        return;
+      }
+      stopPendingVoicePreview();
+      try {
+        const url = URL.createObjectURL(draft.blob);
+        const audio = new Audio(url);
+        draftAudioUrlRef.current = url;
+        draftAudioRef.current = audio;
+        audio.onended = () => stopPendingVoicePreview();
+        audio.onerror = () => {
+          stopPendingVoicePreview();
+          showToast('Could not play this saved voice note.', 'error');
+        };
+        setPlayingVoiceDraftId(draft.clientId);
+        void audio.play().catch(() => {
+          stopPendingVoicePreview();
+          showToast('Tap again to play the saved voice note.', 'error');
+        });
+      } catch {
+        stopPendingVoicePreview();
+        showToast('Could not open this saved voice note.', 'error');
+      }
+    },
+    [playingVoiceDraftId, stopPendingVoicePreview, showToast]
+  );
 
   const handleDiscardPendingVoiceDraft = useCallback(
     async (clientId: string) => {
+      if (playingVoiceDraftId === clientId) {
+        stopPendingVoicePreview();
+      }
       if (!currentUser?.uid || !selectedConvId) return;
       await deletePendingVoiceDraft(currentUser.uid, selectedConvId, clientId);
       setPendingVoiceDrafts((prev) => prev.filter((d) => d.clientId !== clientId));
     },
-    [currentUser?.uid, selectedConvId]
+    [currentUser?.uid, selectedConvId, playingVoiceDraftId, stopPendingVoicePreview]
   );
 
   const handleRetryPendingVoiceDraft = useCallback(
@@ -1756,11 +1827,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     audioDurationSec?: number;
     sharedContent?: DmSharedContent;
     retryClientId?: string;
-  }) => {
-    if (!selectedConv || !currentUser?.uid) return;
+  }): Promise<'sent' | 'queued' | 'failed'> => {
+    if (!selectedConv || !currentUser?.uid) return 'failed';
     if (isOtherBlocked) {
       showToast('Unblock this user to send messages.', 'error');
-      return;
+      return 'failed';
     }
 
     const uid = currentUser.uid;
@@ -1829,7 +1900,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         loadDmOutbox(uid).filter((i) => i.status === 'queued' || i.status === 'sending').length
       );
       showToast('Saved offline — will auto-send when internet returns.');
-      return;
+      return 'queued';
     }
 
     try {
@@ -1853,6 +1924,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       setQueuedTotalCount(
         loadDmOutbox(uid).filter((i) => i.status === 'queued' || i.status === 'sending').length
       );
+      return 'sent';
     } catch (err) {
       if (isTransientNetworkError(err)) {
         enqueueDmOutbox(uid, { ...queuePayload, status: 'queued' });
@@ -1865,7 +1937,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           loadDmOutbox(uid).filter((i) => i.status === 'queued' || i.status === 'sending').length
         );
         showToast('Network weak — message queued & will auto-send online.');
-        return;
+        return 'queued';
       }
       const msg = formatFriendlyDmError(err, 'Failed to send');
       enqueueDmOutbox(uid, { ...queuePayload, status: 'failed', attempts: 1, lastError: msg });
@@ -1875,6 +1947,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         )
       );
       showToast(msg, 'error');
+      return 'failed';
     }
   };
 
@@ -4609,41 +4682,55 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   {/* Saved pending/failed voice recordings kept locally until confirmed upload */}
                   {!voiceRecorderOpen && pendingVoiceDrafts.length > 0 && (
                     <div className="mb-2 space-y-1.5">
-                      {pendingVoiceDrafts.slice(0, 2).map((draft) => (
-                        <div
-                          key={draft.clientId}
-                          className="flex items-center gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-[var(--ink)]"
-                        >
-                          <Mic className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                          <div className="min-w-0 flex-1">
-                            <p className="font-semibold truncate">
-                              Saved voice note ({Math.max(1, draft.durationSec)}s) · Pending upload
-                            </p>
-                            <p className="text-[10px] text-[var(--ink-medium)] truncate">
-                              {draft.lastError}
-                            </p>
+                      {pendingVoiceDrafts.slice(0, 3).map((draft) => {
+                        const isPlayingDraft = playingVoiceDraftId === draft.clientId;
+                        return (
+                          <div
+                            key={draft.clientId}
+                            className="flex items-center gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-[var(--ink)]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePlayPendingVoiceDraft(draft)}
+                              aria-label={isPlayingDraft ? 'Pause saved voice note' : 'Play saved voice note'}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#155EEF] text-white cursor-pointer"
+                            >
+                              {isPlayingDraft ? (
+                                <Pause className="h-3 w-3 fill-current" />
+                              ) : (
+                                <Play className="h-3 w-3 fill-current ml-0.5" />
+                              )}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <p className="font-semibold truncate">
+                                Saved voice note ({Math.max(1, draft.durationSec)}s) · Pending upload
+                              </p>
+                              <p className="text-[10px] text-[var(--ink-medium)] truncate">
+                                {draft.lastError}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={retryingVoiceDraftId === draft.clientId}
+                              onClick={() => void handleRetryPendingVoiceDraft(draft)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#155EEF] hover:bg-[#1049C6] px-2 py-1 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-50 shrink-0"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${retryingVoiceDraftId === draft.clientId ? 'animate-spin' : ''}`}
+                              />
+                              Retry
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDiscardPendingVoiceDraft(draft.clientId)}
+                              aria-label="Discard saved voice note"
+                              className="flex h-7 w-7 items-center justify-center rounded-full text-rose-500 hover:bg-rose-500/15 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            disabled={retryingVoiceDraftId === draft.clientId}
-                            onClick={() => void handleRetryPendingVoiceDraft(draft)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#155EEF] hover:bg-[#1049C6] px-2 py-1 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-50 shrink-0"
-                          >
-                            <RefreshCw
-                              className={`h-3 w-3 ${retryingVoiceDraftId === draft.clientId ? 'animate-spin' : ''}`}
-                            />
-                            Retry
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDiscardPendingVoiceDraft(draft.clientId)}
-                            aria-label="Discard saved voice note"
-                            className="flex h-7 w-7 items-center justify-center rounded-full text-rose-500 hover:bg-rose-500/15 cursor-pointer shrink-0"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 

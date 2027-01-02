@@ -97,10 +97,10 @@ public class ScreenSharePlugin extends Plugin {
             return;
         }
 
-        requestedMaxWidth = Math.max(240, Math.min(1280, call.getInt("maxWidth", 720)));
-        requestedMaxHeight = Math.max(240, Math.min(1280, call.getInt("maxHeight", 1280)));
+        requestedMaxWidth = Math.max(240, Math.min(1280, call.getInt("maxWidth", 640)));
+        requestedMaxHeight = Math.max(240, Math.min(1280, call.getInt("maxHeight", 960)));
         requestedFps = Math.max(4, Math.min(15, call.getInt("fps", 8)));
-        requestedQuality = Math.max(30, Math.min(85, call.getInt("quality", 60)));
+        requestedQuality = Math.max(30, Math.min(80, call.getInt("quality", 55)));
 
         pendingStartCall = call;
         try {
@@ -128,6 +128,8 @@ public class ScreenSharePlugin extends Plugin {
             return;
         }
 
+        // Restore pendingStartCall in case Android recreated MainActivity while the consent dialog was open.
+        pendingStartCall = call;
         try {
             Intent serviceIntent = new Intent(getContext(), ScreenShareService.class);
             serviceIntent.setAction(ScreenShareService.ACTION_START);
