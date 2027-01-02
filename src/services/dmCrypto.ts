@@ -413,3 +413,293 @@ export async function loadLocalIdentityKeyPair(uid: string): Promise<CryptoKeyPa
     db.close();
   }
 }
+
+// =========================================================================
+// Upgrade 6.0 Extensions:
+// 1. Binary attachment encryption (AES-256-GCM + AAD bound to metadata)
+// 2. Passphrase-wrapped key backup / recovery (PBKDF2-SHA-256 + AES-256-GCM)
+// 3. Key rotation epoch metadata
+// 4. Fail-closed guard preventing silent plaintext fallback
+// =========================================================================
+
+export const DM_E2EE_ATTACHMENT_VERSION = 'vio-e2ee-att-v1' as const;
+export const DM_E2EE_BACKUP_VERSION = 'vio-e2ee-backup-v1' as const;
+export const DM_E2EE_BACKUP_MIN_PASSPHRASE_LENGTH = 10;
+export const DM_E2EE_BACKUP_PBKDF2_ITERATIONS = 120_000;
+export const DM_E2EE_BACKUP_SALT_BYTES = 16;
+
+export interface DmAttachmentAadContext extends DmE2eeAadContext {
+  mediaName: string;
+  mimeType: string;
+}
+
+export interface DmEncryptedAttachmentEnvelope {
+  v: typeof DM_E2EE_ATTACHMENT_VERSION;
+  alg: 'AES-256-GCM';
+  iv: string; // base64url, 12 bytes
+  ciphertext: Uint8Array; // encrypted bytes + 128-bit GCM auth tag
+  originalSize: number;
+  senderKeyId: string;
+}
+
+function buildAttachmentAadBytes(ctx: DmAttachmentAadContext): Uint8Array {
+  if (!ctx.conversationId || !ctx.senderId || !ctx.messageId || !ctx.mimeType) {
+    throw new Error('Complete attachment AAD context is required.');
+  }
+  return utf8Encode(
+    JSON.stringify({
+      v: DM_E2EE_ATTACHMENT_VERSION,
+      c: ctx.conversationId,
+      s: ctx.senderId,
+      m: ctx.messageId,
+      n: (ctx.mediaName || '').slice(0, 128),
+      t: ctx.mimeType.toLowerCase().trim(),
+    })
+  );
+}
+
+/**
+ * Encrypts binary attachment bytes (photo, video, voice note, document) with AES-256-GCM
+ * using a fresh 96-bit IV and AAD binding conversation/sender/message/filename/MIME type.
+ */
+export async function encryptDmAttachment(params: {
+  key: CryptoKey;
+  plaintextBytes: Uint8Array;
+  aad: DmAttachmentAadContext;
+  senderKeyId: string;
+}): Promise<DmEncryptedAttachmentEnvelope> {
+  if (!(params.plaintextBytes instanceof Uint8Array) || params.plaintextBytes.byteLength === 0) {
+    throw new Error('Non-empty attachment bytes are required for encryption.');
+  }
+  const subtle = getSubtleCrypto();
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(DM_E2EE_IV_BYTES));
+  const aadBytes = buildAttachmentAadBytes(params.aad);
+  const cipherBuffer = await subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(aadBytes),
+      tagLength: DM_E2EE_TAG_BITS,
+    },
+    params.key,
+    toArrayBuffer(params.plaintextBytes)
+  );
+  return {
+    v: DM_E2EE_ATTACHMENT_VERSION,
+    alg: 'AES-256-GCM',
+    iv: bytesToBase64Url(iv),
+    ciphertext: new Uint8Array(cipherBuffer),
+    originalSize: params.plaintextBytes.byteLength,
+    senderKeyId: params.senderKeyId.slice(0, 32),
+  };
+}
+
+/**
+ * Decrypts and authenticates an encrypted DM attachment envelope.
+ * Rejects tampered bytes, wrong keys, or mismatched AAD metadata.
+ */
+export async function decryptDmAttachment(params: {
+  key: CryptoKey;
+  envelope: DmEncryptedAttachmentEnvelope;
+  aad: DmAttachmentAadContext;
+}): Promise<Uint8Array> {
+  const env = params.envelope;
+  if (
+    !env ||
+    env.v !== DM_E2EE_ATTACHMENT_VERSION ||
+    env.alg !== 'AES-256-GCM' ||
+    !(env.ciphertext instanceof Uint8Array) ||
+    env.ciphertext.byteLength < 17
+  ) {
+    throw new Error('Unsupported or malformed encrypted attachment envelope.');
+  }
+  const iv = base64UrlToBytes(env.iv);
+  if (iv.length !== DM_E2EE_IV_BYTES) {
+    throw new Error('Invalid attachment AES-GCM IV length.');
+  }
+  const subtle = getSubtleCrypto();
+  const aadBytes = buildAttachmentAadBytes(params.aad);
+  const plainBuffer = await subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(aadBytes),
+      tagLength: DM_E2EE_TAG_BITS,
+    },
+    params.key,
+    toArrayBuffer(env.ciphertext)
+  );
+  return new Uint8Array(plainBuffer);
+}
+
+export interface DmWrappedKeyBackup {
+  v: typeof DM_E2EE_BACKUP_VERSION;
+  kdf: 'PBKDF2-SHA-256';
+  iterations: number;
+  salt: string; // base64url, 16 bytes
+  alg: 'AES-256-GCM';
+  iv: string; // base64url, 12 bytes
+  ct: string; // base64url, encrypted backup payload + auth tag
+  createdAt: number;
+}
+
+async function deriveBackupWrappingKey(
+  passphrase: string,
+  salt: Uint8Array,
+  iterations: number
+): Promise<CryptoKey> {
+  if (typeof passphrase !== 'string' || passphrase.trim().length < DM_E2EE_BACKUP_MIN_PASSPHRASE_LENGTH) {
+    throw new Error(
+      `Recovery passphrase must be at least ${DM_E2EE_BACKUP_MIN_PASSPHRASE_LENGTH} characters.`
+    );
+  }
+  if (iterations < 100_000 || iterations > 1_000_000) {
+    throw new Error('Unsupported PBKDF2 iteration count for key backup.');
+  }
+  const subtle = getSubtleCrypto();
+  const baseKey = await subtle.importKey(
+    'raw',
+    toArrayBuffer(utf8Encode(passphrase)),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(salt),
+      iterations,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false, // non-extractable wrapping key
+    ['encrypt', 'decrypt']
+  );
+}
+
+/**
+ * Encrypts a recovery secret / key-material blob using a user passphrase (never plaintext).
+ * Keeps zero unencrypted key material in the returned backup envelope.
+ */
+export async function wrapKeyBackupWithPassphrase(params: {
+  secretBytes: Uint8Array;
+  passphrase: string;
+  iterations?: number;
+  now?: number;
+}): Promise<DmWrappedKeyBackup> {
+  if (!(params.secretBytes instanceof Uint8Array) || params.secretBytes.byteLength === 0) {
+    throw new Error('Non-empty secret bytes are required for encrypted key backup.');
+  }
+  const iterations = params.iterations ?? DM_E2EE_BACKUP_PBKDF2_ITERATIONS;
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(DM_E2EE_BACKUP_SALT_BYTES));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(DM_E2EE_IV_BYTES));
+  const wrapKey = await deriveBackupWrappingKey(params.passphrase, salt, iterations);
+  const aad = utf8Encode(`${DM_E2EE_BACKUP_VERSION}|${iterations}|${bytesToBase64Url(salt)}`);
+  const subtle = getSubtleCrypto();
+  const cipherBuffer = await subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(aad),
+      tagLength: DM_E2EE_TAG_BITS,
+    },
+    wrapKey,
+    toArrayBuffer(params.secretBytes)
+  );
+  return {
+    v: DM_E2EE_BACKUP_VERSION,
+    kdf: 'PBKDF2-SHA-256',
+    iterations,
+    salt: bytesToBase64Url(salt),
+    alg: 'AES-256-GCM',
+    iv: bytesToBase64Url(iv),
+    ct: bytesToBase64Url(new Uint8Array(cipherBuffer)),
+    createdAt: params.now ?? Date.now(),
+  };
+}
+
+/**
+ * Unwraps a passphrase-encrypted key backup. Fails on wrong passphrase or any tampering.
+ */
+export async function unwrapKeyBackupWithPassphrase(params: {
+  backup: DmWrappedKeyBackup;
+  passphrase: string;
+}): Promise<Uint8Array> {
+  const b = params.backup;
+  if (
+    !b ||
+    b.v !== DM_E2EE_BACKUP_VERSION ||
+    b.kdf !== 'PBKDF2-SHA-256' ||
+    b.alg !== 'AES-256-GCM'
+  ) {
+    throw new Error('Unsupported or malformed key backup envelope.');
+  }
+  const salt = base64UrlToBytes(b.salt);
+  const iv = base64UrlToBytes(b.iv);
+  if (salt.length !== DM_E2EE_BACKUP_SALT_BYTES || iv.length !== DM_E2EE_IV_BYTES) {
+    throw new Error('Invalid key backup salt or IV length.');
+  }
+  const ct = base64UrlToBytes(b.ct);
+  const wrapKey = await deriveBackupWrappingKey(params.passphrase, salt, b.iterations);
+  const aad = utf8Encode(`${DM_E2EE_BACKUP_VERSION}|${b.iterations}|${b.salt}`);
+  const subtle = getSubtleCrypto();
+  const plainBuffer = await subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(aad),
+      tagLength: DM_E2EE_TAG_BITS,
+    },
+    wrapKey,
+    toArrayBuffer(ct)
+  );
+  return new Uint8Array(plainBuffer);
+}
+
+export interface DmKeyRotationRecord {
+  epoch: number;
+  activeKeyId: string;
+  previousKeyId?: string;
+  rotatedAt: number;
+}
+
+/**
+ * Advances a participant's key-rotation epoch monotonically with audit metadata.
+ */
+export function createNextKeyEpochRecord(
+  current: DmKeyRotationRecord | null,
+  newKeyId: string,
+  now = Date.now()
+): DmKeyRotationRecord {
+  const trimmedNew = newKeyId.trim().slice(0, 32);
+  if (!trimmedNew) {
+    throw new Error('A valid newKeyId is required to rotate the key epoch.');
+  }
+  if (current && current.activeKeyId === trimmedNew) {
+    throw new Error('Key rotation must use a new public key ID.');
+  }
+  return {
+    epoch: current ? current.epoch + 1 : 1,
+    activeKeyId: trimmedNew,
+    previousKeyId: current?.activeKeyId,
+    rotatedAt: now,
+  };
+}
+
+/**
+ * Fail-closed guard: when encryption is required for a message, refuses to send
+ * or silently fall back to plaintext if a valid encrypted envelope is missing.
+ */
+export function requireEncryptedPayloadOrThrow(
+  encryptionRequired: boolean,
+  envelope: unknown
+): asserts envelope is DmEncryptedEnvelope {
+  if (!encryptionRequired) return;
+  if (!isEncryptedDmEnvelope(envelope)) {
+    throw new Error(
+      'Message encryption failed. Refusing to fall back to plaintext transport.'
+    );
+  }
+}
+

@@ -10,6 +10,7 @@ import {
   fetchMessageableUsers,
   getOrCreateConversation,
   getParticipantOtherThan,
+  resolveSafeAvatarUrl,
   sendDmMessage,
 } from '../../services/dmService';
 import { DEFAULT_AVATAR_URL } from '../../utils/defaultAssets';
@@ -241,9 +242,14 @@ export const ShareToDmModal: React.FC<ShareToDmModalProps> = ({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <img
-                          src={target.profile.avatar || DEFAULT_AVATAR_URL}
+                          src={resolveSafeAvatarUrl(target.profile.avatar, DEFAULT_AVATAR_URL)}
                           alt={target.profile.name}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                              e.currentTarget.src = DEFAULT_AVATAR_URL;
+                            }
+                          }}
                           className="h-10 w-10 rounded-full object-cover shrink-0 bg-[var(--thumb-bg)]"
                         />
                         <div className="min-w-0">

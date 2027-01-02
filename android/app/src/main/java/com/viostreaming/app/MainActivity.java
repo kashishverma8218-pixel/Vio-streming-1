@@ -27,6 +27,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(ScreenSharePlugin.class);
         super.onCreate(savedInstanceState);
 
         backPressedCallback = new OnBackPressedCallback(true) {
@@ -240,5 +241,11 @@ public class MainActivity extends BridgeActivity {
             "(function(){window.__vioPendingDeepLink=" + quotedUrl + ";if(window.__vioHandleDeepLink){window.__vioHandleDeepLink(" + quotedUrl + ");window.__vioPendingDeepLink=null;}})();",
             null
         ));
+    }
+
+    @Override
+    public void onDestroy() {
+        ScreenShareService.requestStop(this);
+        super.onDestroy();
     }
 }

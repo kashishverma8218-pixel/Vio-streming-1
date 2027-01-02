@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertCircle, Pause, Play } from 'lucide-react';
+import { AlertCircle, Pause, Play, RefreshCw } from 'lucide-react';
 import { isSafeMediaUrl } from '../../services/dmHelpers';
 import { formatRecordingSeconds } from './dmUiHelpers';
 
@@ -42,6 +42,7 @@ export const DmVoiceMessagePlayer: React.FC<DmVoiceMessagePlayerProps> = ({
   const [duration, setDuration] = useState<number>(durationSec && durationSec > 0 ? durationSec : 0);
   const [speed, setSpeed] = useState<Speed>(1);
   const [loadError, setLoadError] = useState(false);
+  const [playNotice, setPlayNotice] = useState('');
 
   const safeUrl = isSafeMediaUrl(url, true) ? url : null;
   const bars = useMemo(() => buildSeedBars(seedKey, compact ? 16 : 22), [seedKey, compact]);
@@ -55,6 +56,20 @@ export const DmVoiceMessagePlayer: React.FC<DmVoiceMessagePlayerProps> = ({
       >
         <AlertCircle className="h-3.5 w-3.5 shrink-0" />
         <span>Voice note unavailable</span>
+        {safeUrl && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLoadError(false);
+              setPlayNotice('');
+            }}
+            aria-label="Retry loading voice message"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-white/15 hover:bg-white/25 cursor-pointer"
+          >
+            <RefreshCw className="h-3 w-3" /> Retry
+          </button>
+        )}
       </div>
     );
   }
@@ -64,11 +79,20 @@ export const DmVoiceMessagePlayer: React.FC<DmVoiceMessagePlayerProps> = ({
   const togglePlay = () => {
     const el = audioRef.current;
     if (!el) return;
+    setPlayNotice('');
     if (el.paused) {
       el.playbackRate = speed;
-      void el.play().catch(() => {
+      void el.play().catch((err: unknown) => {
         setPlaying(false);
-        setLoadError(true);
+        const name =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name || '')
+            : '';
+        if (name === 'NotAllowedError') {
+          setPlayNotice('Tap again to play');
+        } else if (name !== 'AbortError') {
+          setPlayNotice('Playback paused — tap to retry');
+        }
       });
     } else {
       el.pause();
@@ -173,7 +197,7 @@ export const DmVoiceMessagePlayer: React.FC<DmVoiceMessagePlayerProps> = ({
             outgoing ? 'opacity-85' : 'text-[var(--ink-medium)]'
           }`}
         >
-          <span>{formatRecordingSeconds(playing ? currentTime : duration)}</span>
+          <span>{playNotice || formatRecordingSeconds(playing ? currentTime : duration)}</span>
           <button
             type="button"
             onClick={(e) => {

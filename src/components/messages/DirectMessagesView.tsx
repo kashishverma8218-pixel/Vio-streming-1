@@ -54,6 +54,8 @@ import {
 } from 'lucide-react';
 import {
   QueuedDmMessage,
+  MAX_OUTBOX_AUTO_ATTEMPTS,
+  computeOutboxBackoffMs,
   enqueueDmOutbox,
   isTransientNetworkError,
   loadDmMessagesCache,
@@ -73,6 +75,12 @@ import { DmPrivacyModal, DmPrivacyUserSummary } from './DmPrivacyModal';
 import { DmSwipeableMessage } from './DmSwipeableMessage';
 import { DmVoiceMessagePlayer } from './DmVoiceMessagePlayer';
 import { DmVoiceRecorder } from './DmVoiceRecorder';
+import {
+  PendingVoiceDraft,
+  deletePendingVoiceDraft,
+  listPendingVoiceDrafts,
+  savePendingVoiceDraft,
+} from '../../services/dmVoiceStore';
 import {
   DEFAULT_PER_CHAT_PRIVACY,
   DM_LOCAL_NOTE_MAX_LENGTH,
@@ -163,6 +171,7 @@ import {
   fetchOlderMessages,
   formatExpiryCountdown,
   formatFileSize,
+  formatFriendlyDmError,
   formatPresenceLabel,
   formatRelativeMessageTime,
   getDocumentTypeLabel,
@@ -174,8 +183,10 @@ import {
   isSafeMediaUrl,
   markConversationDelivered,
   markConversationRead,
+  mergeConversationMessages,
   reportDmTarget,
   resolveLiveParticipantProfile,
+  resolveSafeAvatarUrl,
   saveDmPresenceAndPrivacy,
   sendDmMessage,
   setTypingStatus,
@@ -361,6 +372,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
   // Inline voice recorder open toggle (managed by DmVoiceRecorder component)
   const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
+  const [voiceUploadProgress, setVoiceUploadProgress] = useState<number | null>(null);
+  const [pendingVoiceDrafts, setPendingVoiceDrafts] = useState<PendingVoiceDraft[]>([]);
+  const [retryingVoiceDraftId, setRetryingVoiceDraftId] = useState<string | null>(null);
 
   // VisualViewport height for Android soft keyboard adaptation
   const [viewportMetrics, setViewportMetrics] = useState<{
@@ -707,7 +721,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       (err) => {
         setLoadingMessages(false);
         if (cachedMsgs.length === 0 && !isTransientNetworkError(err)) {
-          setMessagesError(err.message || 'Unable to load messages. Check permissions or connection.');
+          setMessagesError(formatFriendlyDmError(err, 'Unable to load messages. Check permissions or connection.'));
         }
       }
     );
@@ -766,8 +780,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           }
         } catch (err) {
           const nextAttempts = (item.attempts || 0) + 1;
-          if (isTransientNetworkError(err) && nextAttempts < 5) {
-            updateDmOutboxStatus(uid, item.clientId, 'queued');
+          if (isTransientNetworkError(err) && nextAttempts < MAX_OUTBOX_AUTO_ATTEMPTS) {
+            const backoffMs = computeOutboxBackoffMs(nextAttempts);
+            updateDmOutboxStatus(uid, item.clientId, 'queued', {
+              nextRetryAt: Date.now() + backoffMs,
+            });
             if (selectedConvId === item.conversationId) {
               setOptimisticMessages((prev) =>
                 prev.map((m) => (m.clientId === item.clientId ? { ...m, localStatus: 'queued' } : m))
@@ -775,8 +792,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             }
             break;
           }
-          const msg = err instanceof Error ? err.message : 'Failed to send';
-          updateDmOutboxStatus(uid, item.clientId, 'failed', { lastError: msg });
+          const msg = formatFriendlyDmError(err, 'Failed to send');
+          updateDmOutboxStatus(uid, item.clientId, 'failed', {
+            lastError: msg,
+            nextRetryAt: null,
+          });
           if (selectedConvId === item.conversationId) {
             setOptimisticMessages((prev) =>
               prev.map((m) =>
@@ -1175,21 +1195,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
   const combinedMessages = useMemo(() => {
     if (!currentUser) return [];
-    const now = Date.now();
-    const seenIds = new Set<string>();
-    const merged: DmMessage[] = [];
-    for (const m of [...olderMessages, ...messages]) {
-      if (seenIds.has(m.id)) continue;
-      seenIds.add(m.id);
-      if (!m.deletedFor?.includes(currentUser.uid) && !isMessageExpired(m, now)) {
-        merged.push(m);
-      }
-    }
-    merged.sort((a, b) => a.createdAt - b.createdAt);
-    const visibleLocal = optimisticMessages.filter(
-      (m) => !seenIds.has(m.id) && !isMessageExpired(m, now)
-    );
-    return [...merged, ...visibleLocal];
+    return mergeConversationMessages(olderMessages, messages, optimisticMessages, currentUser.uid);
   }, [olderMessages, messages, optimisticMessages, currentUser]);
 
   const filteredEmojis = useMemo(() => filterDmEmojis(emojiSearch), [emojiSearch]);
@@ -1264,7 +1270,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           const map = new Map<string, DmMessage>();
           for (const m of res.messages) map.set(m.id, m);
           for (const m of prev) map.set(m.id, m);
-          return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+          return Array.from(map.values()).sort(
+            (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+          );
         });
         window.requestAnimationFrame(() => {
           if (messagesScrollRef.current) {
@@ -1274,7 +1282,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         });
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not load older messages.', 'error');
+      showToast(formatFriendlyDmError(err, 'Could not load older messages.'), 'error');
     } finally {
       setLoadingOlder(false);
     }
@@ -1569,16 +1577,39 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           retryable: false,
         };
       }
+      const effectiveClientId =
+        clientId || `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const cleanMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+      const persistDraft = async (lastError: string) => {
+        const existing = pendingVoiceDrafts.find((d) => d.clientId === effectiveClientId);
+        const draft: PendingVoiceDraft = {
+          clientId: effectiveClientId,
+          ownerUid: currentUser.uid,
+          conversationId: selectedConv.id,
+          blob,
+          mimeType: cleanMime,
+          durationSec: Math.max(1, Math.round(durationSec || 1)),
+          sizeBytes: blob.size,
+          createdAt: existing?.createdAt ?? Date.now(),
+          attempts: (existing?.attempts ?? 0) + 1,
+          lastError,
+        };
+        await savePendingVoiceDraft(draft);
+        setPendingVoiceDrafts((prev) => [
+          draft,
+          ...prev.filter((d) => d.clientId !== effectiveClientId),
+        ]);
+      };
+
       const onlineNow = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
       if (!onlineNow) {
-        return {
-          ok: false,
-          error: 'Voice messages need an internet connection to upload. Your preview is still ready to play.',
-          retryable: true,
-        };
+        const msg =
+          'Voice messages need an internet connection to upload. Your recording is saved locally to retry later.';
+        await persistDraft(msg);
+        return { ok: false, error: msg, retryable: true };
       }
+      setVoiceUploadProgress(0);
       try {
-        const cleanMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
         const ext = cleanMime.includes('mp4')
           ? 'm4a'
           : cleanMime.includes('ogg')
@@ -1593,6 +1624,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         const uploaded = await uploadDmAudioNote({
           conversationId: selectedConv.id,
           file: audioFile,
+          onProgress: (pct) => setVoiceUploadProgress(pct),
         });
         await executeSend({
           type: 'audio',
@@ -1603,18 +1635,62 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           mediaName: fileName,
           mediaSize: audioFile.size,
           audioDurationSec: Math.max(1, Math.round(durationSec)),
-          retryClientId: clientId,
+          retryClientId: effectiveClientId,
         });
+        // Delete local pending recording ONLY after confirmed upload + Firestore message send.
+        await deletePendingVoiceDraft(currentUser.uid, selectedConv.id, effectiveClientId);
+        setPendingVoiceDrafts((prev) => prev.filter((d) => d.clientId !== effectiveClientId));
         showToast('Voice message sent.');
         return { ok: true };
       } catch (err) {
         const detail = classifyDmStorageErrorDetail(err, 'audio', { isOnline: onlineNow });
+        await persistDraft(detail.message);
         showToast(detail.message, 'error');
         return { ok: false, error: detail.message, retryable: detail.retryable };
+      } finally {
+        setVoiceUploadProgress(null);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedConv, currentUser?.uid, isOnline, showToast]
+    [selectedConv, currentUser?.uid, isOnline, showToast, pendingVoiceDrafts]
+  );
+
+  // Restore any failed/pending local voice recordings when switching conversations.
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    const convId = selectedConvId;
+    if (!uid || !convId) {
+      setPendingVoiceDrafts([]);
+      return;
+    }
+    let active = true;
+    void listPendingVoiceDrafts(uid, convId).then((drafts) => {
+      if (active) setPendingVoiceDrafts(drafts);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.uid, selectedConvId]);
+
+  const handleDiscardPendingVoiceDraft = useCallback(
+    async (clientId: string) => {
+      if (!currentUser?.uid || !selectedConvId) return;
+      await deletePendingVoiceDraft(currentUser.uid, selectedConvId, clientId);
+      setPendingVoiceDrafts((prev) => prev.filter((d) => d.clientId !== clientId));
+    },
+    [currentUser?.uid, selectedConvId]
+  );
+
+  const handleRetryPendingVoiceDraft = useCallback(
+    async (draft: PendingVoiceDraft) => {
+      setRetryingVoiceDraftId(draft.clientId);
+      try {
+        await handleSendVoiceBlob(draft.blob, draft.durationSec, draft.mimeType, draft.clientId);
+      } finally {
+        setRetryingVoiceDraftId(null);
+      }
+    },
+    [handleSendVoiceBlob]
   );
 
   const handleDraftChange = (value: string) => {
@@ -1791,7 +1867,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         showToast('Network weak — message queued & will auto-send online.');
         return;
       }
-      const msg = err instanceof Error ? err.message : 'Failed to send';
+      const msg = formatFriendlyDmError(err, 'Failed to send');
       enqueueDmOutbox(uid, { ...queuePayload, status: 'failed', attempts: 1, lastError: msg });
       setOptimisticMessages((prev) =>
         prev.map((m) =>
@@ -1807,6 +1883,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     if (!clean) return;
     if (editingMsg && selectedConv && currentUser?.uid) {
       const target = editingMsg;
+      const previousDraft = draft;
       setEditingMsg(null);
       setDraft('');
       if (composerRef.current) composerRef.current.style.height = 'auto';
@@ -1825,13 +1902,18 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           }
           showToast('Message updated.');
         } else {
+          // Restore draft & edit state so the user never loses what they typed
+          setEditingMsg(target);
+          setDraft(previousDraft);
           showToast(
-            'Message editing requires deploying the proposed Firestore rule update.',
+            'Unable to save this edit right now. Check your connection or permissions.',
             'error'
           );
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not edit message.', 'error');
+        setEditingMsg(target);
+        setDraft(previousDraft);
+        showToast(formatFriendlyDmError(err, 'Could not edit message.'), 'error');
       }
       return;
     }
@@ -2108,7 +2190,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       setPrivacyModalOpen(false);
       showToast('Privacy settings saved across your devices.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not save settings.', 'error');
+      showToast(formatFriendlyDmError(err, 'Could not save settings.'), 'error');
     } finally {
       setSavingPrivacy(false);
     }
@@ -2462,9 +2544,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                       {localNote ? localNote.text : 'Note…'}
                     </span>
                     <img
-                      src={currentUser.avatar || DEFAULT_AVATAR_URL}
+                      src={resolveSafeAvatarUrl(currentUser.avatar, DEFAULT_AVATAR_URL)}
                       alt={currentUser.name}
                       referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                          e.currentTarget.src = DEFAULT_AVATAR_URL;
+                        }
+                      }}
                       className="h-14 w-14 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
                     />
                     <span className="absolute bottom-0 right-0 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--ink)] text-[var(--bg)] ring-2 ring-[var(--bg)]">
@@ -2488,9 +2575,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     >
                       <div className="relative pt-4">
                         <img
-                          src={peer.profile.avatar || DEFAULT_AVATAR_URL}
+                          src={resolveSafeAvatarUrl(peer.profile.avatar, DEFAULT_AVATAR_URL)}
                           alt={peer.profile.name}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                              e.currentTarget.src = DEFAULT_AVATAR_URL;
+                            }
+                          }}
                           className={`h-14 w-14 rounded-full object-cover bg-[var(--thumb-bg)] ${
                             isActiveThread
                               ? 'ring-2 ring-[#155EEF]'
@@ -2606,9 +2698,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                       >
                         <div className="relative shrink-0">
                           <img
-                            src={other.avatar || DEFAULT_AVATAR_URL}
+                            src={resolveSafeAvatarUrl(other.avatar, DEFAULT_AVATAR_URL)}
                             alt={other.name}
                             referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                                e.currentTarget.src = DEFAULT_AVATAR_URL;
+                              }
+                            }}
                             className="h-13 w-13 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]/70"
                           />
                           {unread > 0 && (
@@ -2824,9 +2921,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   >
                     <div className="relative shrink-0">
                       <img
-                        src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                        src={resolveSafeAvatarUrl(otherParticipant.avatar, DEFAULT_AVATAR_URL)}
                         alt={otherParticipant.name}
                         referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                            e.currentTarget.src = DEFAULT_AVATAR_URL;
+                          }
+                        }}
                         className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
                       />
                       {peerStatus.online && !otherTyping && !isOtherBlocked && (
@@ -3173,9 +3275,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 ) : timelineItems.length === 0 ? (
                   <div className="flex flex-col items-center justify-center py-14 text-center space-y-3">
                     <img
-                      src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                      src={resolveSafeAvatarUrl(otherParticipant.avatar, DEFAULT_AVATAR_URL)}
                       alt={otherParticipant.name}
                       referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                          e.currentTarget.src = DEFAULT_AVATAR_URL;
+                        }
+                      }}
                       className="h-20 w-20 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
                     />
                     <div>
@@ -3377,9 +3484,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                               {!isMine && (
                                 isLastInGroup ? (
                                   <img
-                                    src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                                    src={resolveSafeAvatarUrl(otherParticipant.avatar, DEFAULT_AVATAR_URL)}
                                     alt={otherParticipant.name}
                                     referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                                        e.currentTarget.src = DEFAULT_AVATAR_URL;
+                                      }
+                                    }}
                                     className="h-7 w-7 rounded-full object-cover shrink-0 bg-[var(--thumb-bg)]"
                                   />
                                 ) : (
@@ -3944,9 +4056,15 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 {otherTyping && (
                   <div className="flex items-center gap-2 text-xs text-[var(--ink-medium)]">
                     <img
-                      src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                      src={resolveSafeAvatarUrl(otherParticipant.avatar, DEFAULT_AVATAR_URL)}
                       alt=""
-                      className="h-6 w-6 rounded-full object-cover"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                          e.currentTarget.src = DEFAULT_AVATAR_URL;
+                        }
+                      }}
+                      className="h-6 w-6 rounded-full object-cover bg-[var(--thumb-bg)]"
                     />
                     <div className="flex items-center gap-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border-subtle)] px-3 py-2">
                       <span className="h-1.5 w-1.5 rounded-full bg-[var(--ink-medium)] animate-bounce" />
@@ -4488,10 +4606,53 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     className="hidden"
                   />
 
+                  {/* Saved pending/failed voice recordings kept locally until confirmed upload */}
+                  {!voiceRecorderOpen && pendingVoiceDrafts.length > 0 && (
+                    <div className="mb-2 space-y-1.5">
+                      {pendingVoiceDrafts.slice(0, 2).map((draft) => (
+                        <div
+                          key={draft.clientId}
+                          className="flex items-center gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-[var(--ink)]"
+                        >
+                          <Mic className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <p className="font-semibold truncate">
+                              Saved voice note ({Math.max(1, draft.durationSec)}s) · Pending upload
+                            </p>
+                            <p className="text-[10px] text-[var(--ink-medium)] truncate">
+                              {draft.lastError}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={retryingVoiceDraftId === draft.clientId}
+                            onClick={() => void handleRetryPendingVoiceDraft(draft)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#155EEF] hover:bg-[#1049C6] px-2 py-1 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-50 shrink-0"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${retryingVoiceDraftId === draft.clientId ? 'animate-spin' : ''}`}
+                            />
+                            Retry
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDiscardPendingVoiceDraft(draft.clientId)}
+                            aria-label="Discard saved voice note"
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-rose-500 hover:bg-rose-500/15 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Instagram-style Rounded Pill Composer / Voice Recorder */}
                   {voiceRecorderOpen ? (
                     <DmVoiceRecorder
                       disabled={isOtherBlocked}
+                      uploadProgress={voiceUploadProgress}
+                      onDiscardDraft={(id) => void handleDiscardPendingVoiceDraft(id)}
                       onCancel={() => setVoiceRecorderOpen(false)}
                       onSendAudio={handleSendVoiceBlob}
                     />
@@ -4717,9 +4878,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 text-left hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                   >
                     <img
-                      src={u.avatar || DEFAULT_AVATAR_URL}
+                      src={resolveSafeAvatarUrl(u.avatar, DEFAULT_AVATAR_URL)}
                       alt={u.name}
                       referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                          e.currentTarget.src = DEFAULT_AVATAR_URL;
+                        }
+                      }}
                       className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)]"
                     />
                     <div className="min-w-0 flex-1">
@@ -5254,9 +5420,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     <div key={c.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
                       <div className="flex items-center gap-3 min-w-0">
                         <img
-                          src={other.avatar || DEFAULT_AVATAR_URL}
+                          src={resolveSafeAvatarUrl(other.avatar, DEFAULT_AVATAR_URL)}
                           alt={other.name}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                              e.currentTarget.src = DEFAULT_AVATAR_URL;
+                            }
+                          }}
                           className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)]"
                         />
                         <div className="min-w-0">

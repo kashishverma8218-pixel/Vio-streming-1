@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { CallMode } from '../../types/calls';
 import { DmMessage, DmParticipantProfile } from '../../types/messages';
+import { resolveSafeAvatarUrl } from '../../services/dmHelpers';
 import { DEFAULT_AVATAR_URL } from '../../utils/defaultAssets';
 import { formatMessagePreview } from '../../services/dmHelpers';
 import {
@@ -193,9 +194,14 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
           <div className="px-4 pt-6 pb-5 flex flex-col items-center text-center">
             <div className="relative">
               <img
-                src={participant.avatar || DEFAULT_AVATAR_URL}
+                src={resolveSafeAvatarUrl(participant.avatar, DEFAULT_AVATAR_URL)}
                 alt={participant.name}
                 referrerPolicy="no-referrer"
+                onError={(e) => {
+                  if (e.currentTarget.src !== DEFAULT_AVATAR_URL) {
+                    e.currentTarget.src = DEFAULT_AVATAR_URL;
+                  }
+                }}
                 className="h-20 w-20 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
               />
               {peerOnline && !isBlocked && (

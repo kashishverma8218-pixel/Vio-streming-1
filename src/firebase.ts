@@ -36,13 +36,14 @@ function createFirestoreInstance(): Firestore {
     }
   }
   try {
-    // Use WebChannel with automatic buffering-proxy long-polling fallback and
-    // persistent multi-tab IndexedDB cache so transient 10s backend timeouts
-    // keep the app responsive with cached data instead of starting empty.
+    // Force WebChannel long-polling with a bounded timeout so buffering proxies,
+    // sandboxed preview iframes, and mobile carriers do not stall streaming
+    // connections into a 10s "Could not reach Cloud Firestore backend" timeout.
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -54,7 +55,8 @@ function createFirestoreInstance(): Firestore {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 20 },
           localCache: memoryLocalCache(),
         },
         databaseId
@@ -71,8 +73,16 @@ if (typeof window !== 'undefined') {
   const globalWindow = window as Window & { __vioFirestoreOnlineBound?: boolean };
   if (!globalWindow.__vioFirestoreOnlineBound) {
     globalWindow.__vioFirestoreOnlineBound = true;
-    window.addEventListener('online', () => {
-      enableNetwork(db).catch(() => {});
+    const resumeNetworkIfOnline = () => {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        enableNetwork(db).catch(() => {});
+      }
+    };
+    window.addEventListener('online', resumeNetworkIfOnline);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        resumeNetworkIfOnline();
+      }
     });
   }
 }

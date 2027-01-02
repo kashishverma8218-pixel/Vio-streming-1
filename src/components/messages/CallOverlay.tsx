@@ -563,8 +563,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const usingProcessedVideo = Boolean(processedStream && wantsProcessedVideo);
   const localVideoTransform = `${
-    !usingProcessedVideo && call.facingMode === 'user' ? 'scaleX(-1) ' : ''
-  }scale(${autoFrameScale})`;
+    !usingProcessedVideo && !call.isScreenSharing && call.facingMode === 'user' ? 'scaleX(-1) ' : ''
+  }scale(${call.isScreenSharing ? 1 : autoFrameScale})`;
 
   const renderLocalPreviewFrame = (containerClass: string) => (
     <div className={containerClass}>
@@ -586,8 +586,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           filter: !usingProcessedVideo && cssFilter !== 'none' ? cssFilter : undefined,
           transform: localVideoTransform,
         }}
-        className={`h-full w-full object-cover transition-transform duration-300 ${
-          call.isVideoOff ? 'opacity-0' : 'opacity-100'
+        className={`h-full w-full ${call.isScreenSharing ? 'object-contain bg-[#080D1C]' : 'object-cover'} transition-transform duration-300 ${
+          call.isVideoOff && !call.isScreenSharing ? 'opacity-0' : 'opacity-100'
         }`}
       />
       {!usingProcessedVideo && bgBlurPx > 0 && !call.isVideoOff && (
@@ -608,7 +608,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         rawBypass={effectState.rawBypass}
         lowPower={fallback.lowPower}
       />
-      {call.isVideoOff && (
+      {call.isVideoOff && !call.isScreenSharing && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-[#0F172D] text-white/70">
           <VideoOff className="h-6 w-6" />
           <span className="text-[10px] font-medium">Camera off</span>
@@ -811,6 +811,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               <Signal className="h-3 w-3" />
               <span>{call.networkQuality === 'hd' ? 'HD' : call.networkQuality === 'good' ? 'Good' : 'Low'}</span>
             </span>
+          )}
+          {!isIncoming && !isEnded && call.isScreenSharing && onToggleScreenShare && (
+            <button
+              type="button"
+              onClick={onToggleScreenShare}
+              aria-label="Stop sharing your screen"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#00CFE8] px-2.5 py-1 text-[11px] font-bold text-[#080D1C] shadow-lg shadow-[#00CFE8]/25 cursor-pointer hover:brightness-110 transition-all"
+            >
+              <span className="h-2 w-2 rounded-full bg-[#080D1C] motion-safe:animate-pulse" />
+              <span>Sharing screen · Stop</span>
+            </button>
           )}
           {/* Active Effect On-Screen Indicator with One-Tap Bypass to Raw Feed */}
           {!isIncoming && !isEnded && (activeCount > 0 || effectState.rawBypass) && (
@@ -1046,11 +1057,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                   <button
                     type="button"
                     onClick={onToggleScreenShare}
+                    aria-pressed={Boolean(call.isScreenSharing)}
                     aria-label={call.isScreenSharing ? 'Stop screen share' : 'Share screen'}
                     title={call.isScreenSharing ? 'Stop sharing' : 'Share screen'}
                     className={`flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-full transition-all cursor-pointer active:scale-95 ${
                       call.isScreenSharing
-                        ? 'bg-[#00CFE8] text-[#080D1C]'
+                        ? 'bg-[#00CFE8] text-[#080D1C] ring-2 ring-white/60'
                         : 'bg-white/15 hover:bg-white/25 text-white'
                     }`}
                   >

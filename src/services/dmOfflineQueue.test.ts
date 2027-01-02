@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import {
   StorageLike,
   clearDmOfflineData,
+  computeOutboxBackoffMs,
   enqueueDmOutbox,
+  isOutboxItemReadyForRetry,
   isTransientNetworkError,
   loadDmConversationsCache,
   loadDmMessagesCache,
   loadDmOutbox,
   MAX_OUTBOX_AUTO_ATTEMPTS,
   mergeCachedAndQueuedMessages,
+  OUTBOX_BACKOFF_MAX_MS,
   recoverStuckSendingOutboxItems,
   removeDmOutboxItem,
   saveDmConversationsCache,
@@ -186,5 +189,35 @@ assert.equal(stuckAfter.status, 'queued');
 assert.equal(shouldRetryOutboxItem(stuckAfter), true);
 assert.equal(shouldRetryOutboxItem(exhaustedAfter), false, 'must stop auto-retrying after max attempts');
 assert.equal(shouldRetryOutboxItem(failedAfter), false, 'must not auto-retry permanently failed items');
+
+// 10. Upgrade 6.0: Exponential backoff curve and nextRetryAt cooldown gating
+assert.equal(computeOutboxBackoffMs(0), 0);
+assert.equal(computeOutboxBackoffMs(1), 1_000);
+assert.equal(computeOutboxBackoffMs(2), 2_000);
+assert.equal(computeOutboxBackoffMs(3), 4_000);
+assert.equal(computeOutboxBackoffMs(4), 8_000);
+assert.equal(computeOutboxBackoffMs(20), OUTBOX_BACKOFF_MAX_MS);
+
+const now = 50_000;
+const coolingItem: QueuedDmMessage = {
+  ...q1,
+  senderId: 'u3',
+  clientId: 'backoff_1',
+  status: 'queued',
+  attempts: 2,
+  nextRetryAt: now + 4_000,
+};
+enqueueDmOutbox('u3', coolingItem, { storage });
+assert.equal(isOutboxItemReadyForRetry(coolingItem, now), false);
+assert.equal(shouldRetryOutboxItem(coolingItem, now), false, 'must wait for backoff cooldown');
+assert.equal(isOutboxItemReadyForRetry(coolingItem, now + 4_000), true);
+assert.equal(shouldRetryOutboxItem(coolingItem, now + 4_000), true, 'eligible once cooldown elapses');
+
+const cleared = updateDmOutboxStatus('u3', 'backoff_1', 'failed', {
+  lastError: 'Permanent error',
+  nextRetryAt: null,
+  storage,
+});
+assert.equal(cleared.find((i) => i.clientId === 'backoff_1')?.nextRetryAt, undefined);
 
 console.log('dmOfflineQueue tests passed');

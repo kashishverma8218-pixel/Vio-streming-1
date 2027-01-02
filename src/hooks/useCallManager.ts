@@ -27,6 +27,7 @@ import {
   updateCallStatusDoc,
   WebRtcCallController,
 } from '../services/callService';
+import { stopNativeScreenShareIfActive } from '../services/screenShareService';
 import { fetchUserFollowing } from '../services/firebaseDatabaseService';
 import {
   playVioSound,
@@ -165,6 +166,7 @@ export function useCallManager({
       controllerRef.current.dispose();
       controllerRef.current = null;
     }
+    void stopNativeScreenShareIfActive();
   }, [clearTimers]);
 
   const startDurationTimer = useCallback(() => {
@@ -190,6 +192,7 @@ export function useCallManager({
               phase: 'ended',
               statusText,
               errorText,
+              isScreenSharing: false,
               localStream: null,
               remoteStream: null,
             }
@@ -417,6 +420,7 @@ export function useCallManager({
                 prev ? { ...prev, phase: 'connected', statusText: 'Connected' } : prev
               );
             } else if (state === 'reconnecting') {
+              controller.attemptIceRestart();
               setActiveCall((prev) =>
                 prev ? { ...prev, phase: 'reconnecting', statusText: 'Reconnecting...' } : prev
               );
@@ -587,6 +591,7 @@ export function useCallManager({
               prev ? { ...prev, phase: 'connected', statusText: 'Connected' } : prev
             );
           } else if (state === 'reconnecting') {
+            controller.attemptIceRestart();
             setActiveCall((prev) =>
               prev ? { ...prev, phase: 'reconnecting', statusText: 'Reconnecting...' } : prev
             );
@@ -710,7 +715,9 @@ export function useCallManager({
     if (!controller) return;
     try {
       const nextFacing = await controller.switchCamera();
-      setActiveCall((prev) => (prev ? { ...prev, facingMode: nextFacing } : prev));
+      setActiveCall((prev) =>
+        prev ? { ...prev, facingMode: nextFacing, isScreenSharing: controller.isScreenSharing } : prev
+      );
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Camera switching is not supported on this device.', 'error');
     }
@@ -724,7 +731,11 @@ export function useCallManager({
         setActiveCall((prev) => (prev ? { ...prev, isScreenSharing: false } : prev));
       });
       setActiveCall((prev) => (prev ? { ...prev, isScreenSharing: active } : prev));
+      if (active) {
+        showNotice('Screen sharing started. Tap Stop whenever you are done.', 'info');
+      }
     } catch (err) {
+      setActiveCall((prev) => (prev ? { ...prev, isScreenSharing: false } : prev));
       showNotice(
         err instanceof Error ? err.message : 'Screen sharing is not supported on this device.',
         'error'

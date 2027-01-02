@@ -5,6 +5,7 @@ import {
   classifyMicPermissionError,
   formatRecordingSeconds,
 } from './dmUiHelpers';
+import { normalizeVoiceDurationSec } from '../../services/dmVoiceStore';
 
 const MAX_RECORDING_SECONDS = 120;
 const PLAYBACK_SPEEDS = [1, 1.5, 2] as const;
@@ -20,6 +21,8 @@ interface DmVoiceRecorderProps {
     mimeType: string,
     clientId?: string
   ) => Promise<{ ok: boolean; error?: string; retryable?: boolean }>;
+  uploadProgress?: number | null;
+  onDiscardDraft?: (clientId: string) => void;
   autoStart?: boolean;
 }
 
@@ -74,6 +77,8 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
   disabled = false,
   onCancel,
   onSendAudio,
+  uploadProgress = null,
+  onDiscardDraft,
   autoStart = false,
 }) => {
   const [phase, setPhase] = useState<
@@ -309,7 +314,7 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
         setPreviewUrl(url);
         setPreviewPlaying(false);
         setPreviewTime(0);
-        setPreviewDuration((prev) => (prev > 0 ? prev : Math.max(1, elapsedSecRef.current)));
+        setPreviewDuration(normalizeVoiceDurationSec(null, elapsedSecRef.current));
         setPhase('preview');
       };
 
@@ -459,14 +464,18 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
   const handlePauseOrResume = () => {
     const rec = recorderRef.current;
     if (!rec) return;
-    if (rec.state === 'recording' && typeof rec.pause === 'function') {
-      rec.pause();
-      stopTimer();
-      setPhase('paused');
-    } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
-      rec.resume();
-      startTimer();
-      setPhase('recording');
+    try {
+      if (rec.state === 'recording' && typeof rec.pause === 'function') {
+        rec.pause();
+        stopTimer();
+        setPhase('paused');
+      } else if (rec.state === 'paused' && typeof rec.resume === 'function') {
+        rec.resume();
+        startTimer();
+        setPhase('recording');
+      }
+    } catch {
+      // Some Android WebViews throw InvalidStateError if pause/resume is unsupported mid-chunk.
     }
   };
 
@@ -487,6 +496,7 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
 
   const handleDiscard = () => {
     discardOnStopRef.current = true;
+    const discardedClientId = voiceClientIdRef.current;
     stopTimer();
     stopMeter();
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -498,6 +508,9 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
     }
     stopStream();
     revokePreview();
+    if (discardedClientId) {
+      onDiscardDraft?.(discardedClientId);
+    }
     onCancel();
   };
 
@@ -547,11 +560,11 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
   };
 
   const handleSend = async () => {
-    if (!previewBlob || sending || !uploadRetryable) return;
+    if (!previewBlob || sending) return;
     setSending(true);
     setUploadError('');
     try {
-      const duration = Math.max(1, Math.round(previewDuration || elapsedSecRef.current || 1));
+      const duration = normalizeVoiceDurationSec(previewDuration, elapsedSecRef.current);
       if (!voiceClientIdRef.current) {
         voiceClientIdRef.current = `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       }
@@ -564,7 +577,7 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
         setUploadRetryable(res.retryable !== false);
         setUploadError(
           res.error ||
-            'Voice message upload is currently unavailable on the Spark Free Plan. Your local preview remains playable here.'
+            'Voice message upload failed. Your recording is kept safely on this device so you can preview or retry.'
         );
       }
     } finally {
@@ -691,7 +704,11 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
           }}
           onLoadedMetadata={(e) => {
             const d = e.currentTarget.duration;
-            if (Number.isFinite(d) && d > 0) setPreviewDuration(d);
+            if (Number.isFinite(d) && d > 0) {
+              setPreviewDuration(d);
+            } else {
+              setPreviewDuration((prev) => normalizeVoiceDurationSec(prev, elapsedSecRef.current));
+            }
           }}
           onTimeUpdate={(e) => setPreviewTime(e.currentTarget.currentTime)}
         />
@@ -760,34 +777,80 @@ export const DmVoiceRecorder: React.FC<DmVoiceRecorderProps> = ({
 
           <button
             type="button"
-            disabled={sending || disabled || !uploadRetryable}
+            disabled={sending || disabled}
             onClick={() => void handleSend()}
             title={
-              uploadRetryable
-                ? 'Send voice message'
-                : 'Cloud upload is currently unavailable'
+              uploadError
+                ? 'Retry sending voice message'
+                : 'Send voice message'
             }
             aria-label={
-              uploadRetryable
-                ? 'Send voice message'
-                : 'Voice upload unavailable'
+              uploadError
+                ? 'Retry sending voice message'
+                : 'Send voice message'
             }
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#155EEF] hover:bg-[#1049C6] text-white disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
           >
-            <Send className="h-3.5 w-3.5" />
+            {sending ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : uploadError ? (
+              <RefreshCw className="h-3.5 w-3.5" />
+            ) : (
+              <Send className="h-3.5 w-3.5" />
+            )}
           </button>
         </div>
 
-        {uploadError && (
+        {sending && (
+          <div className="rounded-xl border border-[#155EEF]/25 bg-[#155EEF]/8 px-3 py-1.5 space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--ink)]">
+              <span>Uploading voice message…</span>
+              <span className="tabular-nums">
+                {uploadProgress !== null && Number.isFinite(uploadProgress)
+                  ? `${Math.max(0, Math.min(100, Math.round(uploadProgress)))}%`
+                  : '…'}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--ink-faint)]/25">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#155EEF] to-[#00CFE8] transition-all duration-150"
+                style={{
+                  width: `${
+                    uploadProgress !== null && Number.isFinite(uploadProgress)
+                      ? Math.max(8, Math.min(100, Math.round(uploadProgress)))
+                      : 35
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {uploadError && !sending && (
           <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-[var(--ink)] leading-snug">
             <AlertCircle className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
-            <div className="min-w-0 flex-1 space-y-0.5">
-              {!uploadRetryable && (
-                <p className="font-semibold text-amber-700 dark:text-amber-300">
-                  Cloud upload unavailable
-                </p>
-              )}
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-semibold text-amber-700 dark:text-amber-300">
+                {uploadRetryable ? 'Upload failed — saved locally' : 'Cloud upload unavailable — saved locally'}
+              </p>
               <p className="break-words">{uploadError}</p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={sending || disabled}
+                  onClick={() => void handleSend()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#155EEF] hover:bg-[#1049C6] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3 w-3" /> Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="rounded-lg px-2 py-1 text-[11px] font-semibold text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
+                >
+                  Keep for later
+                </button>
+              </div>
             </div>
           </div>
         )}

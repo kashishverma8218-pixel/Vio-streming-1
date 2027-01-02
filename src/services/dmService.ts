@@ -42,9 +42,11 @@ import {
   formatMessagePreview,
   getDirectConversationId,
   getDmBlockDocId,
+  isSafeMediaUrl,
   sanitizeDmText,
   validateDmAudioFile,
   validateDmDocumentFile,
+  validateDmFileContentSignature,
   validateDmMediaFile,
 } from './dmHelpers';
 import { Channel } from '../types/video';
@@ -63,6 +65,7 @@ export {
   extractSafeLinksFromText,
   formatExpiryCountdown,
   formatFileSize,
+  formatFriendlyDmError,
   formatMessagePreview,
   formatPresenceLabel,
   formatRelativeMessageTime,
@@ -72,14 +75,18 @@ export {
   getMessageExpiresAtMs,
   getParticipantOtherThan,
   groupMessageReactions,
+  inspectFileMagicBytes,
   isMessageExpired,
   isOtherUserTyping,
   isSafeMediaUrl,
   isValidDmId,
+  mergeConversationMessages,
   resolveLiveParticipantProfile,
+  resolveSafeAvatarUrl,
   sanitizeDmText,
   validateDmAudioFile,
   validateDmDocumentFile,
+  validateDmFileContentSignature,
   validateDmMediaFile,
 } from './dmHelpers';
 
@@ -114,7 +121,7 @@ export async function fetchMessageableUsers(currentUserId: string, searchText = 
         channelId: docSnap.id,
         name: data.name || 'Creator',
         handle: data.handle || '',
-        avatar: data.avatar || '',
+        avatar: isSafeMediaUrl(data.avatar, false) ? String(data.avatar).trim() : '',
         verified: Boolean(data.verified),
       };
       if (
@@ -157,11 +164,16 @@ export function subscribeConversations(
       onData(items);
     },
     (error) => {
+      const code = String((error as { code?: unknown } | null)?.code || '').toLowerCase();
       onError?.(error);
-      try {
-        handleFirestoreError(error, OperationType.LIST, DM_COLLECTIONS.CONVERSATIONS);
-      } catch {
-        // surfaced via onError callback without crashing React tree
+      if (code.includes('permission-denied')) {
+        try {
+          handleFirestoreError(error, OperationType.LIST, DM_COLLECTIONS.CONVERSATIONS);
+        } catch {
+          // surfaced via onError callback without crashing React tree
+        }
+      } else {
+        console.warn('DM conversations listener warning:', error?.message || error);
       }
     }
   );
@@ -190,11 +202,16 @@ export function subscribeMessages(
       onData(items);
     },
     (error) => {
+      const code = String((error as { code?: unknown } | null)?.code || '').toLowerCase();
       onError?.(error);
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch {
-        // surfaced via onError
+      if (code.includes('permission-denied')) {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch {
+          // surfaced via onError
+        }
+      } else {
+        console.warn('DM messages listener warning:', error?.message || error);
       }
     }
   );
@@ -373,14 +390,22 @@ export async function getOrCreateConversation(params: {
     throw new Error(privacyCheck.reason);
   }
 
+  const safeSender: DmParticipantProfile = {
+    ...sender,
+    avatar: isSafeMediaUrl(sender.avatar, false) ? sender.avatar.trim() : '',
+  };
+  const safeRecipient: DmParticipantProfile = {
+    ...recipient,
+    avatar: isSafeMediaUrl(recipient.avatar, false) ? recipient.avatar.trim() : '',
+  };
   const now = Date.now();
   const status = isRecipientFollowingSender ? 'active' : 'request';
   const conversation: DmConversation = {
     id: convId,
-    participantIds: [sender.uid, recipient.uid].sort(),
+    participantIds: [safeSender.uid, safeRecipient.uid].sort(),
     participantProfiles: {
-      [sender.uid]: sender,
-      [recipient.uid]: recipient,
+      [safeSender.uid]: safeSender,
+      [safeRecipient.uid]: safeRecipient,
     },
     status,
     initiatorId: sender.uid,
@@ -436,6 +461,21 @@ export async function declineMessageRequest(conversationId: string): Promise<voi
   }
 }
 
+async function verifyFileHeaderSignature(file: File, declaredMimeType: string): Promise<void> {
+  if (typeof file?.slice !== 'function') return;
+  const headerSlice = file.slice(0, 160);
+  if (typeof headerSlice.arrayBuffer !== 'function') return;
+  const buffer = await headerSlice.arrayBuffer();
+  const check = validateDmFileContentSignature(new Uint8Array(buffer), declaredMimeType);
+  if (!check.ok) {
+    throw new DmStorageUploadError({
+      category: 'validation',
+      retryable: false,
+      message: check.error,
+    });
+  }
+}
+
 export async function uploadDmMedia(params: {
   conversationId: string;
   file: File;
@@ -455,6 +495,7 @@ export async function uploadDmMedia(params: {
   if (!validation.ok) {
     throw new Error(validation.error);
   }
+  await verifyFileHeaderSignature(params.file, validation.contentType);
   const cleanName = `${Date.now()}_${params.file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`.slice(0, 120);
   const storagePath = `dmMedia/${params.conversationId}/${user.uid}/${cleanName}`;
   const storageRef = ref(storage, storagePath);
@@ -540,6 +581,14 @@ export async function sendDmMessage(params: {
   if (params.type === 'text' && !cleanText) {
     throw new Error('Message cannot be empty.');
   }
+  const requiresMediaUrl =
+    params.type === 'image' ||
+    params.type === 'video' ||
+    params.type === 'audio' ||
+    params.type === 'document';
+  if (requiresMediaUrl && !isSafeMediaUrl(params.mediaUrl, false)) {
+    throw new Error('Media attachment could not be uploaded securely. Please retry when cloud storage is available.');
+  }
 
   // Idempotent message ID based on clientId when supplied
   const now = Date.now();
@@ -547,14 +596,27 @@ export async function sendDmMessage(params: {
   const messageId = safeClientId ? `msg_${safeClientId}` : `msg_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
   // Deployed firestore.rules enforces `expiresAt is timestamp && > request.time && <= request.time + 8d`.
-  const maxRuleExpiryMs = now + 7.9 * 24 * 60 * 60 * 1000;
+  // Use 7.5d margin to tolerate minor client clock skew ahead of server time.
+  const maxRuleExpiryMs = now + 7.5 * 24 * 60 * 60 * 1000;
   const shouldAttachServerExpiry =
     typeof params.expiresAtMs === 'number' &&
     Number.isFinite(params.expiresAtMs) &&
     params.expiresAtMs > now + 60_000 &&
     params.expiresAtMs <= maxRuleExpiryMs;
 
-  const baseMessage: DmMessage = {
+  const safeMediaSize =
+    typeof params.mediaSize === 'number' && Number.isFinite(params.mediaSize) && params.mediaSize > 0
+      ? Math.floor(params.mediaSize)
+      : undefined;
+  const safeAudioDurationSec =
+    params.type === 'audio' &&
+    typeof params.audioDurationSec === 'number' &&
+    Number.isFinite(params.audioDurationSec) &&
+    params.audioDurationSec >= 0
+      ? Math.max(0, Math.min(300, Math.round(params.audioDurationSec)))
+      : undefined;
+
+  const message: DmMessage = {
     id: messageId,
     conversationId: params.conversation.id,
     senderId: params.senderId,
@@ -565,7 +627,9 @@ export async function sendDmMessage(params: {
     ...(params.mediaStoragePath ? { mediaStoragePath: params.mediaStoragePath } : {}),
     ...(params.mediaMimeType ? { mediaMimeType: params.mediaMimeType } : {}),
     ...(params.mediaName ? { mediaName: params.mediaName.slice(0, 140) } : {}),
-    ...(params.mediaSize ? { mediaSize: params.mediaSize } : {}),
+    ...(safeMediaSize ? { mediaSize: safeMediaSize } : {}),
+    ...(safeAudioDurationSec !== undefined ? { audioDurationSec: safeAudioDurationSec } : {}),
+    ...(params.forwarded === true ? { forwarded: true } : {}),
     ...(params.sharedContent ? { sharedContent: params.sharedContent } : {}),
     ...(params.replyTo ? { replyTo: params.replyTo } : {}),
     ...(shouldAttachServerExpiry ? { expiresAt: Timestamp.fromMillis(params.expiresAtMs!) } : {}),
@@ -576,14 +640,6 @@ export async function sendDmMessage(params: {
     createdAt: now,
     updatedAt: now,
   };
-
-  // Deployed firestore.rules (`isValidDmMessageCreate`) uses strict `hasOnly(...)` without
-  // `forwarded` or `audioDurationSec`. Only attach those extra fields for `audio` (which itself
-  // awaits rules rollout) so live Forward / text / media writes always succeed immediately.
-  const message: DmMessage =
-    params.type === 'audio' && params.audioDurationSec
-      ? { ...baseMessage, audioDurationSec: Math.round(params.audioDurationSec) }
-      : baseMessage;
 
   const convRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, params.conversation.id);
   const msgRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, params.conversation.id, DM_COLLECTIONS.MESSAGES, messageId);
@@ -736,6 +792,7 @@ export async function unsendDmMessage(conversation: DmConversation, message: DmM
   if (!auth.currentUser?.uid || auth.currentUser.uid !== uid || message.senderId !== uid) {
     throw new Error('Only the sender can unsend this message.');
   }
+  if (message.unsent) return;
   const msgRef = doc(db, DM_COLLECTIONS.CONVERSATIONS, conversation.id, DM_COLLECTIONS.MESSAGES, message.id);
   const now = Date.now();
   try {
@@ -777,6 +834,9 @@ export async function editDmMessage(
 ): Promise<'synced' | 'rules_required'> {
   if (!auth.currentUser?.uid || auth.currentUser.uid !== uid || message.senderId !== uid) {
     throw new Error('Only the sender can edit this message.');
+  }
+  if (message.unsent || message.type !== 'text') {
+    throw new Error('Only active text messages can be edited.');
   }
   const cleanText = sanitizeDmText(newText);
   if (!cleanText) {
@@ -852,6 +912,7 @@ export async function uploadDmAudioNote(params: {
   if (!user?.uid) throw new Error('Please sign in to upload voice notes.');
   const validation = validateDmAudioFile(params.file);
   if (!validation.ok) throw new Error(validation.error);
+  await verifyFileHeaderSignature(params.file, validation.contentType);
 
   const cleanName = `${Date.now()}_voice_${params.file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`.slice(0, 120);
   const storagePath = `dmMedia/${params.conversationId}/${user.uid}/${cleanName}`;
@@ -906,6 +967,7 @@ export async function uploadDmDocument(params: {
   if (!user?.uid) throw new Error('Please sign in to upload documents.');
   const validation = validateDmDocumentFile(params.file);
   if (!validation.ok) throw new Error(validation.error);
+  await verifyFileHeaderSignature(params.file, validation.contentType);
 
   const cleanName = `${Date.now()}_doc_${params.file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`.slice(0, 120);
   const storagePath = `dmMedia/${params.conversationId}/${user.uid}/${cleanName}`;

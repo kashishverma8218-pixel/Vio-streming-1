@@ -797,4 +797,281 @@ export function extractSafeLinksFromText(text: string, maxLinks = 2): DmSafeLink
   return results;
 }
 
+export type DmMagicByteMatch =
+  | 'jpeg'
+  | 'png'
+  | 'webp'
+  | 'gif'
+  | 'mp4_mov'
+  | 'webm_mkv'
+  | 'ogg'
+  | 'wav'
+  | 'mp3'
+  | 'pdf'
+  | 'ole_office'
+  | 'zip_ooxml'
+  | 'dangerous_executable'
+  | 'dangerous_markup'
+  | 'unknown';
+
+function matchesPrefix(bytes: Uint8Array, sig: number[], offset = 0): boolean {
+  if (bytes.length < offset + sig.length) return false;
+  for (let i = 0; i < sig.length; i += 1) {
+    if (bytes[offset + i] !== sig[i]) return false;
+  }
+  return true;
+}
+
+function asciiSlice(bytes: Uint8Array, start: number, end: number): string {
+  if (bytes.length < end) return '';
+  let out = '';
+  for (let i = start; i < end; i += 1) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+/**
+ * Inspects actual leading magic bytes of a file header to detect spoofed extensions
+ * or MIME types (e.g., an executable, HTML page, or SVG disguised as `.jpg` or `.pdf`).
+ */
+export function inspectFileMagicBytes(bytes: Uint8Array): DmMagicByteMatch {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) return 'unknown';
+
+  // Block Windows PE (MZ), Linux ELF, Mach-O, and shell scripts immediately
+  if (matchesPrefix(bytes, [0x4d, 0x5a])) return 'dangerous_executable'; // MZ
+  if (matchesPrefix(bytes, [0x7f, 0x45, 0x4c, 0x46])) return 'dangerous_executable'; // ELF
+  if (
+    matchesPrefix(bytes, [0xfe, 0xed, 0xfa, 0xce]) ||
+    matchesPrefix(bytes, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    matchesPrefix(bytes, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    matchesPrefix(bytes, [0xca, 0xfe, 0xba, 0xbe])
+  ) {
+    return 'dangerous_executable';
+  }
+  if (matchesPrefix(bytes, [0x23, 0x21])) return 'dangerous_executable'; // #!
+
+  // Block HTML, SVG, XML, and script markup disguised as media/documents
+  const headText = asciiSlice(bytes, 0, Math.min(bytes.length, 160))
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase();
+  if (
+    headText.startsWith('<!doctype html') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script') ||
+    headText.startsWith('<svg') ||
+    (headText.startsWith('<?xml') && headText.includes('<svg')) ||
+    headText.startsWith('<?php')
+  ) {
+    return 'dangerous_markup';
+  }
+
+  // Images
+  if (matchesPrefix(bytes, [0xff, 0xd8, 0xff])) return 'jpeg';
+  if (matchesPrefix(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'png';
+  if (asciiSlice(bytes, 0, 6) === 'GIF87a' || asciiSlice(bytes, 0, 6) === 'GIF89a') return 'gif';
+  if (asciiSlice(bytes, 0, 4) === 'RIFF' && asciiSlice(bytes, 8, 12) === 'WEBP') return 'webp';
+
+  // Audio / Video
+  if (asciiSlice(bytes, 4, 8) === 'ftyp') return 'mp4_mov';
+  if (matchesPrefix(bytes, [0x1a, 0x45, 0xdf, 0xa3])) return 'webm_mkv';
+  if (asciiSlice(bytes, 0, 4) === 'OggS') return 'ogg';
+  if (asciiSlice(bytes, 0, 4) === 'RIFF' && asciiSlice(bytes, 8, 12) === 'WAVE') return 'wav';
+  if (
+    asciiSlice(bytes, 0, 3) === 'ID3' ||
+    matchesPrefix(bytes, [0xff, 0xfb]) ||
+    matchesPrefix(bytes, [0xff, 0xf3]) ||
+    matchesPrefix(bytes, [0xff, 0xf2])
+  ) {
+    return 'mp3';
+  }
+
+  // Documents
+  if (asciiSlice(bytes, 0, 5) === '%PDF-') return 'pdf';
+  if (matchesPrefix(bytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) return 'ole_office';
+  if (matchesPrefix(bytes, [0x50, 0x4b, 0x03, 0x04])) return 'zip_ooxml';
+
+  return 'unknown';
+}
+
+const MIME_EXPECTED_MAGIC: Record<string, readonly DmMagicByteMatch[]> = {
+  'image/jpeg': ['jpeg'],
+  'image/png': ['png'],
+  'image/webp': ['webp'],
+  'image/gif': ['gif'],
+  'video/mp4': ['mp4_mov'],
+  'video/quicktime': ['mp4_mov'],
+  'video/x-m4v': ['mp4_mov'],
+  'video/webm': ['webm_mkv'],
+  'audio/webm': ['webm_mkv'],
+  'audio/mp4': ['mp4_mov'],
+  'audio/mpeg': ['mp3'],
+  'audio/ogg': ['ogg'],
+  'audio/wav': ['wav'],
+  'application/pdf': ['pdf'],
+  'application/msword': ['ole_office'],
+  'application/vnd.ms-excel': ['ole_office'],
+  'application/vnd.ms-powerpoint': ['ole_office'],
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['zip_ooxml'],
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['zip_ooxml'],
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['zip_ooxml'],
+};
+
+/**
+ * Verifies that a file's actual leading magic bytes match its declared MIME type
+ * and contain no executable or active HTML/SVG/PHP payload signatures.
+ */
+export function validateDmFileContentSignature(
+  bytes: Uint8Array,
+  declaredMimeType: string
+): { ok: true; detected: DmMagicByteMatch } | { ok: false; detected: DmMagicByteMatch; error: string } {
+  const detected = inspectFileMagicBytes(bytes);
+  if (detected === 'dangerous_executable') {
+    return {
+      ok: false,
+      detected,
+      error: 'Blocked file: executable or script signature detected.',
+    };
+  }
+  if (detected === 'dangerous_markup') {
+    return {
+      ok: false,
+      detected,
+      error: 'Blocked file: active HTML, SVG, or script markup detected.',
+    };
+  }
+
+  const normalizedMime = (declaredMimeType || '').toLowerCase().split(';')[0].trim();
+  // Plain text / CSV have no fixed binary magic header; executable & markup checks above still apply.
+  if (normalizedMime === 'text/plain' || normalizedMime === 'text/csv') {
+    return { ok: true, detected };
+  }
+
+  const expected = MIME_EXPECTED_MAGIC[normalizedMime];
+  if (!expected) {
+    return {
+      ok: false,
+      detected,
+      error: 'Unsupported file MIME type for signature verification.',
+    };
+  }
+  if (!expected.includes(detected)) {
+    return {
+      ok: false,
+      detected,
+      error: `File content does not match declared type (${normalizedMime}).`,
+    };
+  }
+  return { ok: true, detected };
+}
+
+/**
+ * Merges paginated older messages, live real-time messages, and optimistic local messages
+ * with strict deduplication by both `id` and `clientId`.
+ * Live snapshot copies ALWAYS take precedence over older paginated snapshots so edits,
+ * reactions, pins, and unsends never revert to stale cached versions.
+ */
+export function mergeConversationMessages(
+  olderMessages: DmMessage[],
+  liveMessages: DmMessage[],
+  optimisticMessages: DmMessage[],
+  currentUserId: string,
+  now = Date.now()
+): DmMessage[] {
+  const byId = new Map<string, DmMessage>();
+  // Insert older first, then live snapshot so live updates overwrite stale older copies.
+  for (const m of olderMessages) {
+    if (m?.id) byId.set(m.id, m);
+  }
+  for (const m of liveMessages) {
+    if (m?.id) byId.set(m.id, m);
+  }
+
+  const confirmedClientIds = new Set<string>();
+  const visibleConfirmed: DmMessage[] = [];
+  for (const m of byId.values()) {
+    if (m.clientId) confirmedClientIds.add(m.clientId);
+    if (!m.deletedFor?.includes(currentUserId) && !isMessageExpired(m, now)) {
+      visibleConfirmed.push(m);
+    }
+  }
+  visibleConfirmed.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+
+  const seenOptimisticClientIds = new Set<string>();
+  const visibleLocal: DmMessage[] = [];
+  for (const m of optimisticMessages) {
+    if (!m?.id) continue;
+    if (byId.has(m.id)) continue;
+    if (m.clientId && (confirmedClientIds.has(m.clientId) || seenOptimisticClientIds.has(m.clientId))) {
+      continue;
+    }
+    if (isMessageExpired(m, now)) continue;
+    if (m.clientId) seenOptimisticClientIds.add(m.clientId);
+    visibleLocal.push(m);
+  }
+  visibleLocal.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+
+  return [...visibleConfirmed, ...visibleLocal];
+}
+
+/**
+ * Returns an HTTPS-only avatar URL or falls back cleanly (blocks http:, javascript:, data:).
+ */
+export function resolveSafeAvatarUrl(url: string | undefined | null, fallbackUrl = ''): string {
+  return isSafeMediaUrl(url, false) ? String(url).trim() : fallbackUrl;
+}
+
+/**
+ * Converts raw Firestore errors (including serialized JSON from `handleFirestoreError`)
+ * into clean, user-friendly messages without leaking email/UID/auth metadata to the UI.
+ */
+export function formatFriendlyDmError(
+  error: unknown,
+  fallback = 'Something went wrong. Please try again.'
+): string {
+  const rawMessage =
+    error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const trimmed = rawMessage.trim();
+  let extracted = trimmed;
+  let code = String((error as { code?: unknown } | null)?.code || '').toLowerCase();
+
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown; code?: unknown };
+      if (typeof parsed.error === 'string') extracted = parsed.error;
+      if (typeof parsed.code === 'string') code = parsed.code.toLowerCase();
+    } catch {
+      // treat as regular message
+    }
+  }
+
+  const lower = extracted.toLowerCase();
+  if (
+    code.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions') ||
+    lower.includes('permission-denied')
+  ) {
+    return 'You do not have permission to perform this action right now.';
+  }
+  if (code.includes('unauthenticated') || lower.includes('unauthenticated')) {
+    return 'Please sign in again to continue.';
+  }
+  if (
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    lower.includes('client is offline') ||
+    lower.includes('backend didn\'t respond') ||
+    lower.includes('network')
+  ) {
+    return 'Connection is weak right now. Please try again when online.';
+  }
+  if (code.includes('resource-exhausted') || lower.includes('quota')) {
+    return 'Too many requests right now. Please wait a moment and retry.';
+  }
+  if (!extracted || extracted.startsWith('{')) {
+    return fallback;
+  }
+  return extracted.slice(0, 220);
+}
 

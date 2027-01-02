@@ -42,6 +42,13 @@ import {
   shouldSurfaceIncomingCall,
   validateIceServers,
 } from './callHelpers';
+import {
+  ScreenShareError,
+  ScreenShareSession,
+  classifyScreenShareError,
+  startScreenShareSession,
+  stopNativeScreenShareIfActive,
+} from './screenShareService';
 
 export {
   buildDefaultIceServers,
@@ -343,6 +350,7 @@ export class WebRtcCallController {
   private disconnectTimer: number | null = null;
   private disposed = false;
   private screenStream: MediaStream | null = null;
+  private screenSession: ScreenShareSession | null = null;
   private savedCameraTrack: MediaStreamTrack | null = null;
   private isAudioMuted = false;
   private isVideoOff = false;
@@ -629,6 +637,13 @@ export class WebRtcCallController {
 
   setVideoOff(off: boolean): void {
     this.isVideoOff = off;
+    if (this.isScreenSharing) {
+      // Do not hide the shared screen when user toggled camera off; apply to saved camera track instead.
+      if (this.savedCameraTrack) {
+        this.savedCameraTrack.enabled = !off;
+      }
+      return;
+    }
     this.localStream?.getVideoTracks().forEach((track) => {
       track.enabled = !off;
     });
@@ -639,9 +654,26 @@ export class WebRtcCallController {
     });
   }
 
+  private findVideoSender(): RTCRtpSender | undefined {
+    if (!this.pc) return undefined;
+    const senders = this.pc.getSenders();
+    return (
+      senders.find((s) => s.track?.kind === 'video') ||
+      senders.find(
+        (s) =>
+          !s.track &&
+          Boolean(this.localStream?.getVideoTracks().length || this.savedCameraTrack)
+      )
+    );
+  }
+
   async switchCamera(): Promise<'user' | 'environment'> {
     if (!this.pc || !this.localStream) {
       throw new Error('No active video call to switch camera.');
+    }
+    // Cleanly stop any active screen share first so we never clobber the screen stream or leave MediaProjection running.
+    if (this.isScreenSharing) {
+      await this.stopScreenShare();
     }
     const nextFacing: 'user' | 'environment' =
       this.currentFacingMode === 'user' ? 'environment' : 'user';
@@ -666,11 +698,9 @@ export class WebRtcCallController {
     }
 
     const oldVideoTrack = this.localStream.getVideoTracks()[0];
-    if (oldVideoTrack) {
-      nextVideoTrack.enabled = oldVideoTrack.enabled;
-    }
+    nextVideoTrack.enabled = oldVideoTrack ? oldVideoTrack.enabled : !this.isVideoOff;
 
-    const sender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
+    const sender = this.findVideoSender();
     if (sender) {
       await sender.replaceTrack(nextVideoTrack);
     }
@@ -681,78 +711,122 @@ export class WebRtcCallController {
     }
     this.localStream.addTrack(nextVideoTrack);
     this.currentFacingMode = nextFacing;
-    this.callbacks.onLocalStream(this.localStream);
+    this.callbacks.onLocalStream(new MediaStream(this.localStream.getTracks()));
     return nextFacing;
   }
 
   async toggleScreenShare(onEnded?: () => void): Promise<boolean> {
     if (!this.pc || !this.localStream || this.disposed) {
-      throw new Error('No active call for screen sharing.');
+      throw new ScreenShareError(classifyScreenShareError(new Error('No active call')));
     }
     if (this.isScreenSharing) {
       await this.stopScreenShare();
       return false;
     }
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error('Screen sharing is not supported on this browser or WebView.');
+
+    const videoSender = this.findVideoSender();
+    if (!videoSender) {
+      throw new ScreenShareError(
+        classifyScreenShareError(
+          new Error('Screen sharing requires an active video sender; this is an audio-only call.')
+        )
+      );
     }
-    const displayStream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
-      audio: false,
+
+    const session = await startScreenShareSession({
+      onStopped: () => {
+        void this.stopScreenShare().finally(() => onEnded?.());
+      },
     });
-    const screenTrack = displayStream.getVideoTracks()[0];
-    if (!screenTrack) {
-      displayStream.getTracks().forEach((t) => t.stop());
-      throw new Error('No screen video track was selected.');
+
+    if (this.disposed || !this.pc || !this.localStream) {
+      await session.stop();
+      throw new ScreenShareError(classifyScreenShareError(new Error('No active call')));
     }
+
+    const screenTrack = session.track;
+    screenTrack.enabled = true;
 
     const currentVideoTrack = this.localStream.getVideoTracks()[0] || null;
     if (currentVideoTrack && !this.savedCameraTrack) {
       this.savedCameraTrack = currentVideoTrack;
     }
 
-    const videoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
-    if (videoSender) {
+    try {
       await videoSender.replaceTrack(screenTrack);
+    } catch (err) {
+      await session.stop();
+      throw new ScreenShareError(classifyScreenShareError(err));
     }
-    if (currentVideoTrack) {
+
+    // Remove only the previous video track; keep the audio track completely untouched.
+    if (currentVideoTrack && currentVideoTrack.id !== screenTrack.id) {
       this.localStream.removeTrack(currentVideoTrack);
     }
-    this.localStream.addTrack(screenTrack);
-    this.screenStream = displayStream;
+    if (!this.localStream.getVideoTracks().some((t) => t.id === screenTrack.id)) {
+      this.localStream.addTrack(screenTrack);
+    }
+    this.screenSession = session;
+    this.screenStream = session.stream;
     this.isScreenSharing = true;
-    screenTrack.onended = () => {
-      void this.stopScreenShare().finally(() => onEnded?.());
-    };
-    this.callbacks.onLocalStream(this.localStream);
+    this.callbacks.onLocalStream(new MediaStream(this.localStream.getTracks()));
     return true;
   }
 
   async stopScreenShare(): Promise<void> {
-    if (!this.screenStream && !this.isScreenSharing) return;
-    const screenTracks = this.screenStream?.getVideoTracks() || [];
+    if (!this.screenSession && !this.screenStream && !this.isScreenSharing) return;
+    const session = this.screenSession;
+    const stream = this.screenStream;
+    this.screenSession = null;
+    this.screenStream = null;
+    this.isScreenSharing = false;
+
+    const screenTracks = stream?.getVideoTracks() || [];
     if (this.localStream) {
       for (const st of screenTracks) {
         this.localStream.removeTrack(st);
       }
     }
-    if (this.screenStream) {
-      this.screenStream.getTracks().forEach((t) => t.stop());
-      this.screenStream = null;
+    if (session) {
+      await session.stop().catch(() => {});
+    } else if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
     }
+
     const restoreTrack = this.savedCameraTrack;
     this.savedCameraTrack = null;
-    this.isScreenSharing = false;
 
     if (restoreTrack && restoreTrack.readyState === 'live') {
-      const videoSender = this.pc?.getSenders().find((s) => s.track?.kind === 'video');
+      restoreTrack.enabled = !this.isVideoOff;
+      const videoSender = this.findVideoSender();
       if (videoSender) {
         await videoSender.replaceTrack(restoreTrack).catch(() => {});
       }
-      this.localStream?.addTrack(restoreTrack);
-      if (this.localStream) {
-        this.callbacks.onLocalStream(this.localStream);
+      if (this.localStream && !this.localStream.getVideoTracks().some((t) => t.id === restoreTrack.id)) {
+        this.localStream.addTrack(restoreTrack);
       }
+      if (this.localStream) {
+        this.callbacks.onLocalStream(new MediaStream(this.localStream.getTracks()));
+      }
+    } else if (this.localStream) {
+      this.callbacks.onLocalStream(new MediaStream(this.localStream.getTracks()));
+    }
+  }
+
+  attemptIceRestart(): void {
+    if (!this.pc || this.disposed) return;
+    try {
+      if (typeof this.pc.restartIce === 'function') {
+        this.pc.restartIce();
+      }
+    } catch {
+      // Older WebViews may not implement restartIce
     }
   }
 
@@ -815,6 +889,13 @@ export class WebRtcCallController {
     this.disposed = true;
     this.clearDisconnectTimer();
     this.pendingCandidates = [];
+    if (this.screenSession) {
+      const sessionToStop = this.screenSession;
+      this.screenSession = null;
+      void sessionToStop.stop().catch(() => {});
+    } else if (this.isScreenSharing) {
+      void stopNativeScreenShareIfActive();
+    }
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((track) => track.stop());
       this.screenStream = null;

@@ -47,6 +47,7 @@ export interface QueuedDmMessage {
   attempts: number;
   status: 'queued' | 'sending' | 'failed';
   lastError?: string;
+  nextRetryAt?: number;
 }
 
 const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -252,18 +253,31 @@ export function updateDmOutboxStatus(
   uid: string,
   clientId: string,
   status: QueuedDmMessage['status'],
-  opts?: { incrementAttempt?: boolean; lastError?: string; storage?: StorageLike | null }
+  opts?: {
+    incrementAttempt?: boolean;
+    lastError?: string;
+    nextRetryAt?: number | null;
+    storage?: StorageLike | null;
+  }
 ): QueuedDmMessage[] {
   if (!uid || !clientId) return [];
   const current = loadDmOutbox(uid, { storage: opts?.storage });
   const next = current.map((item) => {
     if (item.clientId !== clientId) return item;
-    return {
+    const updated: QueuedDmMessage = {
       ...item,
       status,
       attempts: opts?.incrementAttempt ? (item.attempts || 0) + 1 : item.attempts,
       lastError: opts?.lastError,
     };
+    if (opts && 'nextRetryAt' in opts) {
+      if (opts.nextRetryAt === null || opts.nextRetryAt === undefined) {
+        delete updated.nextRetryAt;
+      } else {
+        updated.nextRetryAt = opts.nextRetryAt;
+      }
+    }
+    return updated;
   });
   writeOutboxList(uid, next, { storage: opts?.storage });
   return next;
@@ -281,6 +295,27 @@ export function removeDmOutboxItem(
 }
 
 export const MAX_OUTBOX_AUTO_ATTEMPTS = 5;
+export const OUTBOX_BACKOFF_BASE_MS = 1_000;
+export const OUTBOX_BACKOFF_MAX_MS = 60_000;
+
+/**
+ * Computes capped exponential backoff delay (1s -> 2s -> 4s -> 8s -> 16s ... max 60s)
+ * to prevent retry storms on flaky mobile networks.
+ */
+export function computeOutboxBackoffMs(attempts: number): number {
+  const safeAttempts = Math.max(0, Math.floor(attempts || 0));
+  if (safeAttempts === 0) return 0;
+  const delay = OUTBOX_BACKOFF_BASE_MS * Math.pow(2, safeAttempts - 1);
+  return Math.min(OUTBOX_BACKOFF_MAX_MS, delay);
+}
+
+/**
+ * Checks whether an outbox item's exponential backoff cooldown has elapsed.
+ */
+export function isOutboxItemReadyForRetry(item: QueuedDmMessage, now = Date.now()): boolean {
+  if (typeof item.nextRetryAt !== 'number' || item.nextRetryAt <= 0) return true;
+  return now >= item.nextRetryAt;
+}
 
 /**
  * Recovers orphaned outbox items stuck in `'sending'` state after an unexpected
@@ -308,11 +343,12 @@ export function recoverStuckSendingOutboxItems(
 
 /**
  * Returns true when an outbox item is eligible for automatic resend without
- * risking endless retry loops on permanent failures or excessive attempts.
+ * risking endless retry loops or violating exponential backoff cooldown.
  */
-export function shouldRetryOutboxItem(item: QueuedDmMessage): boolean {
+export function shouldRetryOutboxItem(item: QueuedDmMessage, now = Date.now()): boolean {
   if (item.status !== 'queued') return false;
-  return (item.attempts || 0) < MAX_OUTBOX_AUTO_ATTEMPTS;
+  if ((item.attempts || 0) >= MAX_OUTBOX_AUTO_ATTEMPTS) return false;
+  return isOutboxItemReadyForRetry(item, now);
 }
 
 export function clearDmOfflineData(

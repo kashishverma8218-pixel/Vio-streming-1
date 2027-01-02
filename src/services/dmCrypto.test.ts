@@ -7,14 +7,20 @@ import {
   classifyMessageEncryptionState,
   computePublicKeyId,
   computeSafetyNumber,
+  createNextKeyEpochRecord,
+  decryptDmAttachment,
   decryptDmEnvelope,
   deriveConversationKey,
+  encryptDmAttachment,
   encryptDmPlaintext,
   exportPublicIdentityJwk,
   generateIdentityKeyPair,
   importPeerPublicKey,
   isEncryptedDmEnvelope,
   isValidPublicIdentityJwk,
+  requireEncryptedPayloadOrThrow,
+  unwrapKeyBackupWithPassphrase,
+  wrapKeyBackupWithPassphrase,
 } from './dmCrypto';
 
 async function runTests() {
@@ -139,6 +145,103 @@ async function runTests() {
   assert.equal(classifyMessageEncryptionState({ text: 'legacy hello' }), 'legacy_plaintext');
   assert.equal(classifyMessageEncryptionState({ e2ee: env1 }), 'encrypted');
   assert.equal(isEncryptedDmEnvelope({ v: 'fake', alg: 'NONE' }), false);
+
+  // 9. Upgrade 6.0: Binary attachment AES-256-GCM encryption + AAD binding + tamper rejection
+  const mediaBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42, 99, 100]);
+  const attAad = {
+    conversationId: convId,
+    senderId: 'alice',
+    messageId: 'msg_att_1',
+    mediaName: 'photo.png',
+    mimeType: 'image/png',
+  };
+  const encAtt = await encryptDmAttachment({
+    key: aliceConvKey,
+    plaintextBytes: mediaBytes,
+    aad: attAad,
+    senderKeyId: aliceKeyId,
+  });
+  assert.ok(encAtt.ciphertext.byteLength > mediaBytes.byteLength);
+  const decAtt = await decryptDmAttachment({ key: bobConvKey, envelope: encAtt, aad: attAad });
+  assert.deepEqual(decAtt, mediaBytes);
+  // Wrong MIME type AAD must fail
+  await assert.rejects(() =>
+    decryptDmAttachment({
+      key: bobConvKey,
+      envelope: encAtt,
+      aad: { ...attAad, mimeType: 'application/pdf' },
+    })
+  );
+  // Wrong key must fail
+  await assert.rejects(() =>
+    decryptDmAttachment({ key: malloryConvKey, envelope: encAtt, aad: attAad })
+  );
+  // Tampered byte must fail
+  const tamperedAttBytes = new Uint8Array(encAtt.ciphertext);
+  tamperedAttBytes[tamperedAttBytes.length - 1] ^= 0x01;
+  await assert.rejects(() =>
+    decryptDmAttachment({
+      key: bobConvKey,
+      envelope: { ...encAtt, ciphertext: tamperedAttBytes },
+      aad: attAad,
+    })
+  );
+
+  // 10. Upgrade 6.0: Passphrase-wrapped key backup/recovery (PBKDF2-SHA-256 + AES-256-GCM)
+  const recoverySecret = new Uint8Array(32).fill(7);
+  await assert.rejects(() =>
+    wrapKeyBackupWithPassphrase({ secretBytes: recoverySecret, passphrase: 'short' })
+  );
+  const backup = await wrapKeyBackupWithPassphrase({
+    secretBytes: recoverySecret,
+    passphrase: 'Correct-Horse-VIO-Battery-99!',
+    now: 123456,
+  });
+  assert.equal(backup.kdf, 'PBKDF2-SHA-256');
+  assert.ok(backup.iterations >= 100_000);
+  const unwrapped = await unwrapKeyBackupWithPassphrase({
+    backup,
+    passphrase: 'Correct-Horse-VIO-Battery-99!',
+  });
+  assert.deepEqual(unwrapped, recoverySecret);
+  await assert.rejects(() =>
+    unwrapKeyBackupWithPassphrase({
+      backup,
+      passphrase: 'Wrong-Passphrase-Attempt-99!',
+    })
+  );
+  const tamperedSaltBytes = base64UrlToBytes(backup.salt);
+  tamperedSaltBytes[0] ^= 0xaa;
+  await assert.rejects(() =>
+    unwrapKeyBackupWithPassphrase({
+      backup: { ...backup, salt: bytesToBase64Url(tamperedSaltBytes) },
+      passphrase: 'Correct-Horse-VIO-Battery-99!',
+    })
+  );
+
+  // 11. Upgrade 6.0: Key rotation epoch metadata
+  const bobKeyId = await computePublicKeyId(bobPubJwk);
+  const epoch1 = createNextKeyEpochRecord(null, aliceKeyId, 1000);
+  assert.equal(epoch1.epoch, 1);
+  assert.equal(epoch1.activeKeyId, aliceKeyId);
+  assert.equal(epoch1.previousKeyId, undefined);
+  assert.throws(() => createNextKeyEpochRecord(epoch1, aliceKeyId, 2000));
+  const epoch2 = createNextKeyEpochRecord(epoch1, bobKeyId, 2000);
+  assert.equal(epoch2.epoch, 2);
+  assert.equal(epoch2.previousKeyId, aliceKeyId);
+  assert.equal(epoch2.activeKeyId, bobKeyId);
+
+  // 12. Upgrade 6.0: Fail-closed guard blocks silent plaintext fallback
+  assert.doesNotThrow(() => requireEncryptedPayloadOrThrow(false, undefined));
+  assert.doesNotThrow(() => requireEncryptedPayloadOrThrow(true, env1));
+  assert.throws(
+    () => requireEncryptedPayloadOrThrow(true, null),
+    /Refusing to fall back to plaintext/
+  );
+  assert.throws(
+    () => requireEncryptedPayloadOrThrow(true, { text: 'plaintext' }),
+    /Refusing to fall back to plaintext/
+  );
 
   console.log('dmCrypto tests passed');
 }
