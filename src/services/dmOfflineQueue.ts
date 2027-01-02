@@ -40,6 +40,7 @@ export interface QueuedDmMessage {
   mediaMimeType?: string;
   mediaName?: string;
   mediaSize?: number;
+  audioDurationSec?: number;
   sharedContent?: DmSharedContent;
   replyTo?: DmReplyPreview;
   createdAt: number;
@@ -319,6 +320,7 @@ export function queuedItemToOptimisticMessage(item: QueuedDmMessage): DmMessage 
     mediaMimeType: item.mediaMimeType,
     mediaName: item.mediaName,
     mediaSize: item.mediaSize,
+    audioDurationSec: item.audioDurationSec,
     sharedContent: item.sharedContent,
     replyTo: item.replyTo,
     reactions: {},

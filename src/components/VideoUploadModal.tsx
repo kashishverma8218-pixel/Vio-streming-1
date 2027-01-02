@@ -1551,6 +1551,8 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
               videoId: finalVideoId,
               folder: 'videos',
               visibility,
+              uploadTarget: publishTarget,
+              durationHintSeconds: videoDuration > 0 ? Math.round(videoDuration) : undefined,
               onProgress: (pct, bytesTransferred, total) => {
                 setUploadProgress(Math.min(85, Math.round(pct * 0.85)));
                 setUploadedBytes(formatFileSize(bytesTransferred));
@@ -1596,6 +1598,14 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
               'Uploaded file could not be verified in Google Cloud Storage.',
               'GCS_VERIFY_FAILED',
               404
+            );
+          }
+          if (verified.sizeBytes !== file.size) {
+            uploadedObjectRef.current = null;
+            throw new StreamingServiceError(
+              `Uploaded file size mismatch (${verified.sizeBytes} of ${file.size} bytes received). Click Retry Upload to resume.`,
+              'GCS_SIZE_MISMATCH',
+              422
             );
           }
           effectiveUrl = `/api/media/object/${encodeURIComponent(finalVideoId)}`;
@@ -1900,8 +1910,18 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
       console.error('Video upload/publish error:', err);
       setIsPublishing(false);
       setUploadPhase('failed');
-      setUploadSpeed('Upload failed · Click Retry Upload');
-      let readableError = 'Failed to upload video to Cloud Storage. Click "Retry Upload" to resume.';
+      const errCode = err instanceof StreamingServiceError ? err.code : undefined;
+      const isBucketUnavailable =
+        errCode === 'GCS_BUCKET_NOT_FOUND' || errCode === 'GCS_PERMISSION_DENIED';
+      if (isBucketUnavailable) {
+        setStorageUnavailable(true);
+        setUploadSpeed('Cloud Storage bucket unavailable · Use Local Vault or HTTPS URL');
+      } else {
+        setUploadSpeed('Upload failed · Check error below');
+      }
+      let readableError = isBucketUnavailable
+        ? 'Cloud Storage bucket is not enabled in Firebase Console yet. Save to Local Vault (offline), publish via HTTPS Stream URL, or enable Firebase Storage.'
+        : 'Failed to upload video to Cloud Storage. Check your connection and try again.';
       if (err instanceof Error && err.message) {
         if (err.message.trim().startsWith('{')) {
           try {
@@ -3878,7 +3898,12 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                     {uploadPhase === 'verifying' && `Verifying object & uploading thumbnail (${uploadProgress}%)...`}
                     {uploadPhase === 'processing' && `Saving & starting Cloud Transcoder (${uploadProgress}%)...`}
                     {uploadPhase === 'completed' && `${uploadSpeed || 'Upload complete · Saved to Vio streaming'}`}
-                    {uploadPhase === 'failed' && 'Upload interrupted · Click Retry Upload to resume'}
+                    {uploadPhase === 'failed' &&
+                      (storageUnavailable
+                        ? 'Cloud Storage bucket not enabled yet · Save locally or use HTTPS URL'
+                        : resumableControllerRef.current && resumableControllerRef.current.getCommittedOffset() > 0
+                        ? `Upload interrupted at ${uploadProgress}% · Click Retry Upload to resume`
+                        : uploadSpeed || 'Upload failed · Review error message above')}
                     {(uploadPhase === 'staged' || uploadPhase === 'idle') &&
                       `${uploadSpeed} · ${file ? formatFileSize(file.size) : totalBytes}`}
                   </span>
@@ -3926,7 +3951,7 @@ export const VideoUploadModal: React.FC<VideoUploadModalProps> = ({
                       className="min-h-[40px] inline-flex items-center gap-1.5 rounded-full bg-[#155EEF] hover:bg-[#0F4ACC] px-4 py-1.5 text-xs font-bold text-white shadow-sm cursor-pointer"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
-                      <span>Retry Upload</span>
+                      <span>{storageUnavailable ? 'Re-check Storage' : 'Retry Upload'}</span>
                     </button>
                   )}
 

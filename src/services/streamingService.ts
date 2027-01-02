@@ -456,6 +456,76 @@ export async function checkUploadPermissions(): Promise<UploadPermissionCheck> {
   }
 }
 
+const UPLOAD_CONTROL_TIMEOUT_MS = 25_000;
+const UPLOAD_CHUNK_TIMEOUT_MS = 60_000;
+
+function inferUploadContentType(
+  file: File,
+  folder: 'videos' | 'thumbnails' | 'profileImages'
+): string {
+  const rawMime = (file.type || '').toLowerCase().split(';')[0].trim();
+  if (rawMime && rawMime !== 'application/octet-stream') {
+    return rawMime;
+  }
+  const lower = (file.name || '').toLowerCase();
+  if (folder === 'videos') {
+    if (lower.endsWith('.mov')) return 'video/quicktime';
+    if (lower.endsWith('.webm')) return 'video/webm';
+    if (lower.endsWith('.m4v')) return 'video/x-m4v';
+    return 'video/mp4';
+  }
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'image/jpeg';
+}
+
+async function fetchWithUploadTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  label: string
+): Promise<Response> {
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const externalSignal = init.signal;
+
+  const onExternalAbort = () => timeoutController.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      timeoutController.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: timeoutController.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError' && timedOut) {
+      throw new StreamingServiceError(
+        `${label} timed out after ${Math.round(timeoutMs / 1000)}s. Check your network connection and click Retry Upload.`,
+        'UPLOAD_TIMEOUT',
+        408
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 /**
  * Requests an authorized Google Cloud Storage resumable upload session from the server.
  */
@@ -466,17 +536,42 @@ export async function requestResumableUploadSession(params: {
   contentType: string;
   fileSizeBytes: number;
   visibility?: 'public' | 'unlisted' | 'private';
+  uploadTarget?: 'video' | 'reel';
+  durationHintSeconds?: number;
 }): Promise<UploadSessionResponse> {
-  const idToken = await getFirebaseAuthToken();
-  const headers = await buildProtectedHeaders({
+  let idToken = await getFirebaseAuthToken();
+  let headers = await buildProtectedHeaders({
     'Content-Type': 'application/json',
     Authorization: `Bearer ${idToken}`,
   });
-  const res = await fetch(resolveApiUrl('/api/uploads/session'), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params),
-  });
+  let res = await fetchWithUploadTimeout(
+    resolveApiUrl('/api/uploads/session'),
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    },
+    UPLOAD_CONTROL_TIMEOUT_MS,
+    'Upload authorization'
+  );
+
+  if (res.status === 401 && auth.currentUser) {
+    idToken = await auth.currentUser.getIdToken(true);
+    headers = await buildProtectedHeaders({
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    });
+    res = await fetchWithUploadTimeout(
+      resolveApiUrl('/api/uploads/session'),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(params),
+      },
+      UPLOAD_CONTROL_TIMEOUT_MS,
+      'Upload authorization'
+    );
+  }
 
   return parseStreamingApiJson<UploadSessionResponse>(res, 'Upload authorization');
 }
@@ -491,9 +586,12 @@ export async function verifyUploadedStorageObject(objectPath: string): Promise<{
   const headers = await buildProtectedHeaders({
     Authorization: `Bearer ${idToken}`,
   });
-  const res = await fetch(resolveApiUrl(`/api/uploads/verify?objectPath=${encodeURIComponent(objectPath)}`), {
-    headers,
-  });
+  const res = await fetchWithUploadTimeout(
+    resolveApiUrl(`/api/uploads/verify?objectPath=${encodeURIComponent(objectPath)}`),
+    { headers },
+    UPLOAD_CONTROL_TIMEOUT_MS,
+    'Uploaded object verification'
+  );
   return parseStreamingApiJson(res, 'Uploaded object verification');
 }
 
@@ -529,6 +627,8 @@ export class ResumableUploadController {
   readonly videoId: string;
   readonly folder: 'videos' | 'thumbnails' | 'profileImages';
   readonly visibility: 'public' | 'unlisted' | 'private';
+  readonly uploadTarget: 'video' | 'reel';
+  readonly durationHintSeconds?: number;
   readonly contentType: string;
 
   private session: UploadSessionResponse | null = null;
@@ -537,6 +637,8 @@ export class ResumableUploadController {
   private abortController: AbortController | null = null;
   private state: ResumableUploadControllerState = 'idle';
   private hasAttemptedUpload = false;
+  private completedResult: ResumableUploadResult | null = null;
+  private inFlightPromise: Promise<ResumableUploadResult> | null = null;
   private onProgress?: (pct: number, bytesTransferred: number, totalBytes: number) => void;
   private onStateChange?: (state: ResumableUploadControllerState) => void;
 
@@ -545,6 +647,8 @@ export class ResumableUploadController {
     videoId: string;
     folder: 'videos' | 'thumbnails' | 'profileImages';
     visibility?: 'public' | 'unlisted' | 'private';
+    uploadTarget?: 'video' | 'reel';
+    durationHintSeconds?: number;
     onProgress?: (pct: number, bytesTransferred: number, totalBytes: number) => void;
     onStateChange?: (state: ResumableUploadControllerState) => void;
   }) {
@@ -552,7 +656,9 @@ export class ResumableUploadController {
     this.videoId = params.videoId;
     this.folder = params.folder;
     this.visibility = params.visibility || 'public';
-    this.contentType = params.file.type || (this.folder === 'videos' ? 'video/mp4' : 'image/jpeg');
+    this.uploadTarget = params.uploadTarget || 'video';
+    this.durationHintSeconds = params.durationHintSeconds;
+    this.contentType = inferUploadContentType(params.file, this.folder);
     this.onProgress = params.onProgress;
     this.onStateChange = params.onStateChange;
   }
@@ -591,6 +697,21 @@ export class ResumableUploadController {
     }
   }
 
+  private async requestFreshSession(): Promise<UploadSessionResponse> {
+    this.committedOffset = 0;
+    this.hasAttemptedUpload = false;
+    return requestResumableUploadSession({
+      videoId: this.videoId,
+      folder: this.folder,
+      fileName: this.file.name,
+      contentType: this.contentType,
+      fileSizeBytes: this.file.size,
+      visibility: this.visibility,
+      uploadTarget: this.uploadTarget,
+      durationHintSeconds: this.durationHintSeconds,
+    });
+  }
+
   /**
    * Probes GCS for how many bytes were committed before interruption.
    * Returns -1 if session expired (404/410), or committed byte offset >= 0.
@@ -601,12 +722,17 @@ export class ResumableUploadController {
 
     if (!this.useServerChunkProxy) {
       try {
-        const directRes = await fetch(session.uploadUrl, {
-          method: 'PUT',
-          headers: {
-            'Content-Range': probeRange,
+        const directRes = await fetchWithUploadTimeout(
+          session.uploadUrl,
+          {
+            method: 'PUT',
+            headers: {
+              'Content-Range': probeRange,
+            },
           },
-        });
+          UPLOAD_CONTROL_TIMEOUT_MS,
+          'Upload resume probe'
+        );
         if (directRes.status === 308) {
           return parseCommittedByteOffset(directRes.headers.get('Range'));
         }
@@ -623,17 +749,41 @@ export class ResumableUploadController {
       }
     }
 
-    const idToken = await getFirebaseAuthToken();
-    const proxyHeaders = await buildProtectedHeaders({
+    let idToken = await getFirebaseAuthToken();
+    let proxyHeaders = await buildProtectedHeaders({
       Authorization: `Bearer ${idToken}`,
       'X-Upload-Session-Token': session.uploadSessionToken,
       'Content-Type': this.contentType,
       'Content-Range': probeRange,
     });
-    const proxyRes = await fetch(resolveApiUrl('/api/uploads/chunk'), {
-      method: 'PUT',
-      headers: proxyHeaders,
-    });
+    let proxyRes = await fetchWithUploadTimeout(
+      resolveApiUrl('/api/uploads/chunk'),
+      {
+        method: 'PUT',
+        headers: proxyHeaders,
+      },
+      UPLOAD_CONTROL_TIMEOUT_MS,
+      'Upload resume probe'
+    );
+
+    if (proxyRes.status === 401 && auth.currentUser) {
+      idToken = await auth.currentUser.getIdToken(true);
+      proxyHeaders = await buildProtectedHeaders({
+        Authorization: `Bearer ${idToken}`,
+        'X-Upload-Session-Token': session.uploadSessionToken,
+        'Content-Type': this.contentType,
+        'Content-Range': probeRange,
+      });
+      proxyRes = await fetchWithUploadTimeout(
+        resolveApiUrl('/api/uploads/chunk'),
+        {
+          method: 'PUT',
+          headers: proxyHeaders,
+        },
+        UPLOAD_CONTROL_TIMEOUT_MS,
+        'Upload resume probe'
+      );
+    }
 
     if (proxyRes.status === 308) {
       const range = await parseChunk308Range(proxyRes);
@@ -645,6 +795,9 @@ export class ResumableUploadController {
     if (proxyRes.status === 404 || proxyRes.status === 410) {
       return -1;
     }
+    if (proxyRes.status === 403) {
+      return -1;
+    }
     return this.committedOffset;
   }
 
@@ -652,35 +805,36 @@ export class ResumableUploadController {
     if (this.state === 'canceled') {
       throw new StreamingServiceError('Upload was canceled.', 'UPLOAD_CANCELED');
     }
+    if (this.state === 'completed' && this.completedResult) {
+      return this.completedResult;
+    }
+    if (this.inFlightPromise) {
+      return this.inFlightPromise;
+    }
 
+    this.inFlightPromise = this.runUploadLoop(false).finally(() => {
+      this.inFlightPromise = null;
+    });
+    return this.inFlightPromise;
+  }
+
+  private async runUploadLoop(didRestartExpiredSession: boolean): Promise<ResumableUploadResult> {
     const totalSize = this.file.size;
+    if (totalSize <= 0) {
+      this.setState('failed');
+      throw new StreamingServiceError('Selected file is empty (0 bytes).', 'EMPTY_FILE', 400);
+    }
+
     this.setState('uploading');
 
     try {
       // Create a fresh session if none exists or token expired
       if (!this.session || Date.now() >= this.session.expiresAt - 60_000) {
-        this.committedOffset = 0;
-        this.session = await requestResumableUploadSession({
-          videoId: this.videoId,
-          folder: this.folder,
-          fileName: this.file.name,
-          contentType: this.contentType,
-          fileSizeBytes: totalSize,
-          visibility: this.visibility,
-        });
+        this.session = await this.requestFreshSession();
       } else if (this.committedOffset > 0 || this.hasAttemptedUpload) {
         const probed = await this.probeRemoteCommittedOffset(this.session);
         if (probed < 0) {
-          // Session expired remotely — cleanly create a new session from byte 0
-          this.committedOffset = 0;
-          this.session = await requestResumableUploadSession({
-            videoId: this.videoId,
-            folder: this.folder,
-            fileName: this.file.name,
-            contentType: this.contentType,
-            fileSizeBytes: totalSize,
-            visibility: this.visibility,
-          });
+          this.session = await this.requestFreshSession();
         } else {
           this.committedOffset = probed;
         }
@@ -694,7 +848,7 @@ export class ResumableUploadController {
     const session = this.session;
     const chunkSize = Math.max(256 * 1024, session.maxChunkBytes || 8 * 1024 * 1024);
 
-    const initialPct = totalSize > 0 ? Math.min(100, Math.round((this.committedOffset / totalSize) * 100)) : 100;
+    const initialPct = Math.min(100, Math.round((this.committedOffset / totalSize) * 100));
     this.onProgress?.(initialPct, this.committedOffset, totalSize);
 
     while (this.committedOffset < totalSize) {
@@ -710,6 +864,7 @@ export class ResumableUploadController {
       const contentRange = `bytes ${this.committedOffset}-${end - 1}/${totalSize}`;
       let chunkSuccess = false;
       let lastErr: Error | null = null;
+      let refreshedAuthForChunk = false;
 
       for (let attempt = 0; attempt < 3 && !chunkSuccess; attempt++) {
         if (this.getState() === 'paused') {
@@ -725,15 +880,20 @@ export class ResumableUploadController {
         try {
           if (!this.useServerChunkProxy) {
             try {
-              const directRes = await fetch(session.uploadUrl, {
-                method: 'PUT',
-                headers: {
-                  'Content-Type': this.contentType,
-                  'Content-Range': contentRange,
+              const directRes = await fetchWithUploadTimeout(
+                session.uploadUrl,
+                {
+                  method: 'PUT',
+                  headers: {
+                    'Content-Type': this.contentType,
+                    'Content-Range': contentRange,
+                  },
+                  body: chunk,
+                  signal: controller.signal,
                 },
-                body: chunk,
-                signal: controller.signal,
-              });
+                UPLOAD_CHUNK_TIMEOUT_MS,
+                'Cloud Storage chunk upload'
+              );
 
               if (directRes.status === 308) {
                 const committed = parseCommittedByteOffset(directRes.headers.get('Range'));
@@ -750,14 +910,14 @@ export class ResumableUploadController {
                 this.session = null;
                 this.committedOffset = 0;
                 throw new StreamingServiceError(
-                  'Upload session expired. Click Retry Upload to start a fresh session.',
+                  'Upload session expired in Cloud Storage.',
                   'UPLOAD_SESSION_EXPIRED',
                   directRes.status
                 );
               }
               const errText = await directRes.text().catch(() => '');
               throw new StreamingServiceError(
-                errText || `Direct GCS upload returned HTTP ${directRes.status}`,
+                errText || `Direct Cloud Storage upload returned HTTP ${directRes.status}`,
                 'GCS_DIRECT_UPLOAD_FAILED',
                 directRes.status
               );
@@ -774,20 +934,32 @@ export class ResumableUploadController {
           }
 
           if (this.useServerChunkProxy) {
-            const idToken = await getFirebaseAuthToken();
+            const idToken =
+              refreshedAuthForChunk && auth.currentUser
+                ? await auth.currentUser.getIdToken(true)
+                : await getFirebaseAuthToken();
             const proxyHeaders = await buildProtectedHeaders({
               Authorization: `Bearer ${idToken}`,
               'X-Upload-Session-Token': session.uploadSessionToken,
               'Content-Type': this.contentType,
               'Content-Range': contentRange,
             });
-            const proxyRes = await fetch(resolveApiUrl('/api/uploads/chunk'), {
-              method: 'PUT',
-              headers: proxyHeaders,
-              body: chunk,
-              signal: controller.signal,
-            });
+            const proxyRes = await fetchWithUploadTimeout(
+              resolveApiUrl('/api/uploads/chunk'),
+              {
+                method: 'PUT',
+                headers: proxyHeaders,
+                body: chunk,
+                signal: controller.signal,
+              },
+              UPLOAD_CHUNK_TIMEOUT_MS,
+              'Resumable chunk upload'
+            );
 
+            if (proxyRes.status === 401 && !refreshedAuthForChunk && auth.currentUser) {
+              refreshedAuthForChunk = true;
+              continue;
+            }
             if (proxyRes.status === 308) {
               const range = await parseChunk308Range(proxyRes);
               const committed = parseCommittedByteOffset(range);
@@ -815,7 +987,7 @@ export class ResumableUploadController {
                 this.session = null;
                 this.committedOffset = 0;
                 throw new StreamingServiceError(
-                  chunkErr?.message || 'Upload session expired. Click Retry Upload to restart.',
+                  chunkErr?.message || 'Upload session expired.',
                   'UPLOAD_SESSION_EXPIRED',
                   410
                 );
@@ -826,11 +998,23 @@ export class ResumableUploadController {
         } catch (err: any) {
           this.abortController = null;
           const currentState = this.getState();
-          if (err?.name === 'AbortError' || currentState === 'paused' || currentState === 'canceled') {
+          if (
+            !(err instanceof StreamingServiceError && err.code === 'UPLOAD_TIMEOUT') &&
+            (err?.name === 'AbortError' || currentState === 'paused' || currentState === 'canceled')
+          ) {
             throw new StreamingServiceError(
               currentState === 'paused' ? 'Upload paused by user.' : 'Upload canceled by user.',
               currentState === 'paused' ? 'UPLOAD_PAUSED' : 'UPLOAD_CANCELED'
             );
+          }
+
+          // Automatically restart once if an active resumable session expired remotely
+          if (
+            err instanceof StreamingServiceError &&
+            err.code === 'UPLOAD_SESSION_EXPIRED' &&
+            !didRestartExpiredSession
+          ) {
+            return this.runUploadLoop(true);
           }
 
           lastErr = err instanceof Error ? err : new Error(String(err));
@@ -840,7 +1024,7 @@ export class ResumableUploadController {
             break;
           }
           if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
           }
         } finally {
           if (this.abortController === controller) {
@@ -854,18 +1038,20 @@ export class ResumableUploadController {
         throw lastErr || new StreamingServiceError('Resumable upload interrupted after 3 retries.');
       }
 
-      const pct = totalSize > 0 ? Math.min(100, Math.round((this.committedOffset / totalSize) * 100)) : 100;
+      const pct = Math.min(100, Math.round((this.committedOffset / totalSize) * 100));
       this.onProgress?.(pct, this.committedOffset, totalSize);
     }
 
-    this.setState('completed');
-    return {
+    const result: ResumableUploadResult = {
       objectPath: session.objectPath,
       gcsUri: session.gcsUri,
       bucketName: session.bucketName,
       bytesTransferred: this.committedOffset,
       totalBytes: totalSize,
     };
+    this.completedResult = result;
+    this.setState('completed');
+    return result;
   }
 }
 

@@ -3,24 +3,34 @@ import {
   DM_LOCAL_NOTE_MAX_LENGTH,
   DM_LOCAL_NOTE_TTL_MS,
   buildDmTimelineItems,
+  classifyMicPermissionError,
   clearDmDraft,
   extractSharedLinksFromMessages,
   formatCallCardMeta,
   formatDateSeparator,
   formatExactTimestamp,
   formatRecordingSeconds,
+  getDisappearingDurationMs,
   getDmChatTheme,
+  getReadableTextColor,
   getShortDisplayName,
   isSingleEmojiMessage,
+  isValidHexColor,
   loadAllDmDrafts,
+  loadCustomChatThemeColor,
+  loadDisappearingSetting,
   loadDmDraft,
   loadLocalDmNote,
   loadPinnedMessageId,
+  loadPinnedMessageIds,
   matchesDmInboxFilter,
   mergeStringRecord,
+  saveCustomChatThemeColor,
+  saveDisappearingSetting,
   saveDmDraft,
   saveLocalDmNote,
   savePinnedMessageId,
+  savePinnedMessageIds,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
 import { DmMessage } from '../../types/messages';
@@ -195,5 +205,79 @@ assert.deepEqual(
   { a: 'localA', b: 'remoteB', c: 'remoteC' }
 );
 assert.ok(formatExactTimestamp(baseTime).length > 5);
+
+// 12. Light & Custom themes, hex validation, readable contrast
+assert.equal(getDmChatTheme('light_minimal').name, 'Light');
+assert.equal(getDmChatTheme('midnight_navy').name, 'Dark Navy');
+assert.equal(getDmChatTheme('custom', '#713bff').accentHex, '#713BFF');
+assert.equal(isValidHexColor('#155EEF'), true);
+assert.equal(isValidHexColor('blue'), false);
+assert.equal(getReadableTextColor('#080D1C'), '#FFFFFF');
+assert.equal(getReadableTextColor('#FFFFFF'), '#080D1C');
+memStore.clear();
+saveCustomChatThemeColor('dm_c', '#00cfe8');
+assert.equal(loadCustomChatThemeColor('dm_c'), '#00CFE8');
+saveCustomChatThemeColor('dm_c', 'not-a-color');
+assert.equal(loadCustomChatThemeColor('dm_c'), '#00CFE8');
+
+// 13. Disappearing 24h / 7d / 30d settings
+saveDisappearingSetting('dm_d', '30d');
+assert.equal(loadDisappearingSetting('dm_d'), '30d');
+assert.equal(getDisappearingDurationMs('off'), null);
+assert.equal(getDisappearingDurationMs('24h'), 86_400_000);
+assert.equal(getDisappearingDurationMs('7d'), 7 * 86_400_000);
+assert.equal(getDisappearingDurationMs('30d'), 30 * 86_400_000);
+
+// 14. Multi-pin persistence
+memStore.clear();
+savePinnedMessageIds('dm_p', ['m1', 'm2', 'm1', 'm3']);
+assert.deepEqual(loadPinnedMessageIds('dm_p'), ['m1', 'm2', 'm3']);
+assert.equal(loadPinnedMessageId('dm_p'), 'm1');
+savePinnedMessageIds('dm_p', []);
+assert.deepEqual(loadPinnedMessageIds('dm_p'), []);
+
+// 15. Microphone permission & recorder error classification
+const unsupportedMic = classifyMicPermissionError({ name: 'UnsupportedBrowserError' });
+assert.equal(unsupportedMic.kind, 'unsupported');
+assert.equal(unsupportedMic.canRetry, false);
+
+const insecureMic = classifyMicPermissionError({ name: 'SecurityError' });
+assert.equal(insecureMic.kind, 'insecure');
+assert.equal(insecureMic.canRetry, false);
+
+const dismissedByMsg = classifyMicPermissionError(
+  { name: 'NotAllowedError', message: 'Permission dismissed' },
+  { permissionState: 'prompt', attemptCount: 1 }
+);
+assert.equal(dismissedByMsg.kind, 'dismissed');
+assert.equal(dismissedByMsg.canRetry, true);
+assert.equal(dismissedByMsg.showSettingsHint, false);
+
+const dismissedByState = classifyMicPermissionError(
+  { name: 'NotAllowedError', message: 'User aborted' },
+  { permissionState: 'prompt', attemptCount: 1 }
+);
+assert.equal(dismissedByState.kind, 'dismissed');
+assert.equal(dismissedByState.canRetry, true);
+
+const deniedMic = classifyMicPermissionError(
+  { name: 'NotAllowedError', message: 'Permission denied' },
+  { permissionState: 'denied', attemptCount: 1 }
+);
+assert.equal(deniedMic.kind, 'denied');
+assert.equal(deniedMic.showSettingsHint, true);
+assert.equal(deniedMic.canRetry, true);
+
+const deniedLoopGuard = classifyMicPermissionError(
+  { name: 'NotAllowedError', message: 'Permission denied' },
+  { permissionState: 'denied', attemptCount: 3 }
+);
+assert.equal(deniedLoopGuard.kind, 'denied');
+assert.equal(deniedLoopGuard.canRetry, false);
+
+assert.equal(classifyMicPermissionError({ name: 'NotFoundError' }).kind, 'unavailable');
+assert.equal(classifyMicPermissionError({ name: 'NotReadableError' }).kind, 'busy');
+assert.equal(classifyMicPermissionError({ name: 'TrackStartError' }).kind, 'busy');
+assert.equal(classifyMicPermissionError({ name: 'EmptyAudioError' }).kind, 'empty');
 
 console.log('dmUiHelpers.test.ts: ALL PASSED');

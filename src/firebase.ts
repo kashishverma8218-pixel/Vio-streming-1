@@ -21,7 +21,7 @@ const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 export const googleWebClientId = (
-  import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID ||
+  import.meta.env?.VITE_GOOGLE_WEB_CLIENT_ID ||
   (firebaseConfig as { oAuthClientId?: string }).oAuthClientId ||
   ''
 ).trim();
@@ -78,9 +78,12 @@ if (typeof window !== 'undefined') {
 }
 
 export const storage = getStorage(app);
+// Cap retry windows so unavailable buckets or CORS/network errors fail fast instead of stalling for 10 minutes.
+storage.maxUploadRetryTime = 15_000;
+storage.maxOperationRetryTime = 15_000;
 
 const appCheckSiteKey = (
-  import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY ||
+  import.meta.env?.VITE_FIREBASE_APP_CHECK_SITE_KEY ||
   (firebaseConfig as { recaptchaSiteKey?: string }).recaptchaSiteKey ||
   ''
 ).trim();

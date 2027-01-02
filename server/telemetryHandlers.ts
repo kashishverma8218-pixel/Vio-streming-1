@@ -205,7 +205,7 @@ export function createInfrastructureStatusHandler(deps: TelemetryRouteDependenci
           ? 'Edge CDN Ready (Warming)'
           : bucketHealth.accessible
           ? 'Origin Edge Cache Ready (Warming)'
-          : 'Unavailable';
+          : 'Origin Cache Ready (No Storage Bucket)';
 
       return res.json({
         status: operationalStatus,

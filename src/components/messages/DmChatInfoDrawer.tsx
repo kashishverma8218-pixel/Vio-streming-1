@@ -12,6 +12,7 @@ import {
   Flag,
   Palette,
   Phone,
+  Pin,
   Search,
   Shield,
   SlidersHorizontal,
@@ -20,15 +21,21 @@ import {
   UserMinus,
   Users,
   Video,
+  X,
 } from 'lucide-react';
 import { CallMode } from '../../types/calls';
 import { DmMessage, DmParticipantProfile } from '../../types/messages';
 import { DEFAULT_AVATAR_URL } from '../../utils/defaultAssets';
+import { formatMessagePreview } from '../../services/dmHelpers';
 import {
   DM_CHAT_THEMES,
+  DM_CUSTOM_THEME_SWATCHES,
+  DM_DISAPPEARING_OPTIONS,
   DisappearingMode,
   DmChatThemeId,
   getDmChatTheme,
+  getReadableTextColor,
+  isValidHexColor,
 } from './dmUiHelpers';
 import { DmSharedMediaPanel } from './DmSharedMediaPanel';
 
@@ -43,10 +50,14 @@ interface DmChatInfoDrawerProps {
   isBlocked: boolean;
   canCall: boolean;
   themeId: DmChatThemeId;
+  customThemeColor?: string;
   disappearingMode: DisappearingMode;
   messages: DmMessage[];
-  onSelectTheme: (themeId: DmChatThemeId) => void;
+  pinnedMessages?: DmMessage[];
+  onSelectTheme: (themeId: DmChatThemeId, customColor?: string) => void;
   onSelectDisappearing: (mode: DisappearingMode) => void;
+  onJumpToMessage?: (messageId: string) => void;
+  onUnpinMessage?: (messageId: string) => void;
   onViewProfile: () => void;
   onStartSearch: () => void;
   onToggleMute: () => void;
@@ -73,10 +84,14 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   isBlocked,
   canCall,
   themeId,
+  customThemeColor = '#155EEF',
   disappearingMode,
   messages,
+  pinnedMessages = [],
   onSelectTheme,
   onSelectDisappearing,
+  onJumpToMessage,
+  onUnpinMessage,
   onViewProfile,
   onStartSearch,
   onToggleMute,
@@ -93,29 +108,40 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
 }) => {
   const [showThemes, setShowThemes] = useState(false);
   const [previewThemeId, setPreviewThemeId] = useState<DmChatThemeId>(themeId);
+  const [previewCustomHex, setPreviewCustomHex] = useState<string>(customThemeColor);
+  const [hexInput, setHexInput] = useState<string>(customThemeColor);
   const [showDisappearing, setShowDisappearing] = useState(false);
-  const [pendingDisappearing, setPendingDisappearing] = useState<'24h' | '7d' | null>(null);
+  const [pendingDisappearing, setPendingDisappearing] = useState<'24h' | '7d' | '30d' | null>(null);
   const [showGroupNotice, setShowGroupNotice] = useState(false);
 
   useEffect(() => {
     setPreviewThemeId(themeId);
-  }, [themeId, open]);
+    const valid = isValidHexColor(customThemeColor) ? customThemeColor.toUpperCase() : '#155EEF';
+    setPreviewCustomHex(valid);
+    setHexInput(valid);
+  }, [themeId, customThemeColor, open]);
 
   if (!open) return null;
 
-  const activeTheme = getDmChatTheme(themeId);
-  const previewTheme = getDmChatTheme(previewThemeId);
-  const hasThemeChange = previewThemeId !== themeId;
+  const activeTheme = getDmChatTheme(themeId, customThemeColor);
+  const previewTheme = getDmChatTheme(previewThemeId, previewCustomHex);
+  const hasThemeChange =
+    previewThemeId !== themeId ||
+    (previewThemeId === 'custom' &&
+      previewCustomHex.toUpperCase() !== customThemeColor.toUpperCase());
 
   const disappearingLabel =
     disappearingMode === '24h'
-      ? '24 hours (device preview)'
+      ? '24 hours · expiry timestamp attached'
       : disappearingMode === '7d'
-      ? '7 days (device preview)'
+      ? '7 days · expiry timestamp attached'
+      : disappearingMode === '30d'
+      ? '30 days (device preview)'
       : 'Off';
 
   return (
     <div
+      data-no-swipe="true"
       className="fixed inset-0 z-[72] flex justify-end bg-black/45"
       onClick={onClose}
     >
@@ -124,7 +150,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
         aria-modal="true"
         aria-label={`Chat details for ${participant.name}`}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md h-full bg-[var(--bg)] border-l border-[var(--border-subtle)] flex flex-col shadow-xl pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+        className="w-full max-w-md h-full bg-[var(--bg)] border-l border-[var(--border-subtle)] flex flex-col shadow-xl pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-x-hidden"
       >
         {/* Top bar */}
         <div className="flex items-center justify-between px-3 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg)] shrink-0">
@@ -132,7 +158,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close chat info"
-            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
           >
             <ArrowLeft className="h-5 w-5" />
           </button>
@@ -334,7 +360,17 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                     </div>
                     <div className="flex justify-end">
                       <span
-                        className={`max-w-[78%] rounded-[18px] rounded-br-md px-3 py-1.5 text-[13px] ${previewTheme.gradientClass}`}
+                        className={`max-w-[78%] rounded-[18px] rounded-br-md px-3 py-1.5 text-[13px] ${
+                          previewTheme.id === 'custom' ? '' : previewTheme.gradientClass
+                        }`}
+                        style={
+                          previewTheme.id === 'custom'
+                            ? {
+                                backgroundColor: previewTheme.accentHex,
+                                color: getReadableTextColor(previewTheme.accentHex),
+                              }
+                            : undefined
+                        }
                       >
                         Yes, looks super crisp!
                       </span>
@@ -342,7 +378,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                   </div>
 
                   {/* Theme swatches */}
-                  <div className="grid grid-cols-4 gap-2">
+                  <div className="grid grid-cols-5 gap-1.5">
                     {DM_CHAT_THEMES.map((theme) => {
                       const selected = theme.id === previewThemeId;
                       return (
@@ -350,19 +386,36 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                           key={theme.id}
                           type="button"
                           onClick={() => setPreviewThemeId(theme.id)}
-                          className={`flex flex-col items-center gap-1.5 rounded-xl py-2 px-1 transition-colors cursor-pointer ${
+                          className={`flex flex-col items-center gap-1 rounded-xl py-2 px-1 transition-colors cursor-pointer ${
                             selected
                               ? 'bg-[var(--surface)] ring-1 ring-[var(--ink)]/25'
                               : 'hover:bg-[var(--card-hover)]/60'
                           }`}
                         >
                           <span
-                            className="relative flex h-9 w-9 items-center justify-center rounded-full"
-                            style={{ background: theme.swatchStyle }}
+                            className="relative flex h-8 w-8 items-center justify-center rounded-full"
+                            style={{
+                              background:
+                                theme.id === 'custom'
+                                  ? previewCustomHex
+                                  : theme.swatchStyle,
+                            }}
                           >
-                            {selected && <Check className="h-4 w-4 text-white drop-shadow-sm" />}
+                            {selected && (
+                              <Check
+                                className="h-3.5 w-3.5 drop-shadow-sm"
+                                style={{
+                                  color:
+                                    theme.id === 'custom'
+                                      ? getReadableTextColor(previewCustomHex)
+                                      : theme.id === 'light_minimal'
+                                      ? '#080D1C'
+                                      : '#FFFFFF',
+                                }}
+                              />
+                            )}
                           </span>
-                          <span className="text-[11px] font-medium text-[var(--ink)] truncate max-w-full">
+                          <span className="text-[10px] font-medium text-[var(--ink)] truncate max-w-full">
                             {theme.name}
                           </span>
                         </button>
@@ -370,16 +423,76 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                     })}
                   </div>
 
+                  {/* Custom color picker */}
+                  {previewThemeId === 'custom' && (
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-[var(--ink)]">
+                          Custom bubble color
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={previewCustomHex}
+                            onChange={(e) => {
+                              const next = e.target.value.toUpperCase();
+                              setPreviewCustomHex(next);
+                              setHexInput(next);
+                            }}
+                            aria-label="Pick custom chat theme color"
+                            className="h-7 w-9 rounded border border-[var(--border-subtle)] bg-transparent cursor-pointer"
+                          />
+                          <input
+                            type="text"
+                            value={hexInput}
+                            maxLength={7}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setHexInput(val);
+                              if (isValidHexColor(val)) {
+                                setPreviewCustomHex(val.toUpperCase());
+                              }
+                            }}
+                            aria-label="Custom chat theme hex code"
+                            placeholder="#155EEF"
+                            className="w-20 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg)] px-2 py-1 text-[11px] font-mono text-[var(--ink)] uppercase focus:outline-none focus:border-[#155EEF]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {DM_CUSTOM_THEME_SWATCHES.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => {
+                              setPreviewCustomHex(hex);
+                              setHexInput(hex);
+                            }}
+                            aria-label={`Use color ${hex}`}
+                            className={`h-6 w-6 rounded-full cursor-pointer transition-transform hover:scale-110 ${
+                              previewCustomHex.toUpperCase() === hex.toUpperCase()
+                                ? 'ring-2 ring-offset-2 ring-[var(--ink)]'
+                                : ''
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Apply / Cancel */}
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <span className="text-[11px] text-[var(--ink-medium)]">
-                      Applies immediately · cloud sync activates after rules update.
+                      Saved per chat on this device; syncs when cloud preferences are available.
                     </span>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={() => {
                           setPreviewThemeId(themeId);
+                          setPreviewCustomHex(customThemeColor);
+                          setHexInput(customThemeColor);
                           setShowThemes(false);
                         }}
                         className="rounded-lg px-3 py-1.5 text-xs font-semibold text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
@@ -390,7 +503,10 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                         type="button"
                         disabled={!hasThemeChange}
                         onClick={() => {
-                          onSelectTheme(previewThemeId);
+                          onSelectTheme(
+                            previewThemeId,
+                            previewThemeId === 'custom' ? previewCustomHex : undefined
+                          );
                           setShowThemes(false);
                         }}
                         className="rounded-lg bg-[#155EEF] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1049C6] disabled:opacity-45 cursor-pointer"
@@ -429,14 +545,8 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
               </button>
               {showDisappearing && (
                 <div className="px-4 pb-4 pt-1 space-y-2.5">
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { id: 'off', label: 'Off' },
-                        { id: '24h', label: '24 hours' },
-                        { id: '7d', label: '7 days' },
-                      ] as const
-                    ).map((opt) => (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {DM_DISAPPEARING_OPTIONS.map((opt) => (
                       <button
                         key={opt.id}
                         type="button"
@@ -448,7 +558,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                             setPendingDisappearing(opt.id);
                           }
                         }}
-                        className={`rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                        className={`rounded-xl py-2 px-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                           disappearingMode === opt.id
                             ? 'bg-[#155EEF] text-white'
                             : pendingDisappearing === opt.id
@@ -456,7 +566,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                             : 'bg-[var(--surface)] text-[var(--ink-medium)] hover:text-[var(--ink)]'
                         }`}
                       >
-                        {opt.label}
+                        {opt.shortLabel === 'Off' ? 'Off' : opt.label}
                       </button>
                     ))}
                   </div>
@@ -465,13 +575,18 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                       <div className="flex items-start gap-2 font-semibold text-amber-700 dark:text-amber-300">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                         <span>
-                          Before enabling {pendingDisappearing === '24h' ? '24 hours' : '7 days'}
+                          Before enabling{' '}
+                          {pendingDisappearing === '24h'
+                            ? '24 hours'
+                            : pendingDisappearing === '7d'
+                            ? '7 days'
+                            : '30 days'}
                         </span>
                       </div>
                       <p className="text-[var(--ink-medium)] text-[11px]">
-                        This is currently a local preview preference only. Messages are not
-                        automatically deleted from Firestore or backups, and the other person may
-                        still keep or screenshot them.
+                        {pendingDisappearing === '30d'
+                          ? 'The current deployed Firestore rule limits server expiry timestamps to 8 days, so 30 days acts as a local preview policy only. Existing messages are never silently deleted.'
+                          : 'New messages include a Firestore expiry timestamp and are automatically hidden in the app after expiration. Automated backend TTL deletion is not enabled yet, and screenshots cannot be blocked or detected on web.'}
                       </p>
                       <div className="flex justify-end gap-2 pt-0.5">
                         <button
@@ -490,7 +605,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                           }}
                           className="rounded-lg bg-[#155EEF] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
                         >
-                          Enable preview
+                          Enable
                         </button>
                       </div>
                     </div>
@@ -561,9 +676,62 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
 
           <div className="h-px bg-[var(--border-subtle)]" />
 
+          {/* Pinned Messages */}
+          {pinnedMessages.length > 0 && (
+            <>
+              <div className="px-4 py-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink-medium)]">
+                    <Pin className="h-3.5 w-3.5 text-[#155EEF] dark:text-[#00CFE8]" />
+                    Pinned messages ({pinnedMessages.length})
+                  </h3>
+                </div>
+                <div className="space-y-1.5">
+                  {pinnedMessages.map((pm) => (
+                    <div
+                      key={pm.id}
+                      className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onJumpToMessage?.(pm.id);
+                        }}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="text-xs font-medium text-[var(--ink)] truncate">
+                          {formatMessagePreview(pm.unsent ? 'unsent' : pm.type, pm.text || pm.mediaName || '')}
+                        </div>
+                        <div className="text-[10px] text-[var(--ink-medium)]">
+                          {new Date(pm.createdAt).toLocaleDateString([], {
+                            month: 'short',
+                            day: 'numeric',
+                          })}{' '}
+                          · Tap to jump
+                        </div>
+                      </button>
+                      {onUnpinMessage && (
+                        <button
+                          type="button"
+                          onClick={() => onUnpinMessage(pm.id)}
+                          aria-label="Unpin message"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div className="h-px bg-[var(--border-subtle)]" />
+            </>
+          )}
+
           {/* Shared Media */}
           <div className="px-4 py-5 space-y-3">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-medium)]">
+            <h3 className="text-xs font-bold text-[var(--ink-medium)]">
               Shared media
             </h3>
             <DmSharedMediaPanel
@@ -585,14 +753,14 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
 
           {/* Privacy & Safety Actions */}
           <div className="py-2">
-            <div className="px-4 py-2 text-xs font-semibold uppercase tracking-wider text-[var(--ink-medium)]">
+            <div className="px-4 py-2 text-xs font-bold text-[var(--ink-medium)]">
               Actions
             </div>
             <div className="divide-y divide-[var(--border-subtle)]/50">
               <button
                 type="button"
                 onClick={onRequestRestrict}
-                className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-[var(--card-hover)]/60 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] flex items-center justify-between px-4 py-3.5 text-left hover:bg-[var(--card-hover)]/60 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#155EEF]/50"
               >
                 <span className="flex items-center gap-3 text-[14px] font-medium text-[var(--ink)]">
                   <UserMinus className="h-4 w-4 text-amber-500" />
@@ -604,7 +772,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={onRequestBlock}
-                className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-rose-500/8 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] flex items-center justify-between px-4 py-3.5 text-left hover:bg-rose-500/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-rose-500/50"
               >
                 <span className="flex items-center gap-3 text-[14px] font-medium text-rose-500">
                   <Ban className="h-4 w-4" />
@@ -616,7 +784,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={onRequestReport}
-                className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-amber-500/8 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] flex items-center justify-between px-4 py-3.5 text-left hover:bg-amber-500/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-500/50"
               >
                 <span className="flex items-center gap-3 text-[14px] font-medium text-amber-600 dark:text-amber-400">
                   <Flag className="h-4 w-4" />
@@ -628,7 +796,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
               <button
                 type="button"
                 onClick={onRequestDeleteConversation}
-                className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-rose-500/8 transition-colors cursor-pointer"
+                className="w-full min-h-[48px] flex items-center justify-between px-4 py-3.5 text-left hover:bg-rose-500/8 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-rose-500/50"
               >
                 <span className="flex items-center gap-3 text-[14px] font-medium text-rose-500">
                   <Trash2 className="h-4 w-4" />

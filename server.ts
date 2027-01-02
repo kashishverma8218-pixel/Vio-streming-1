@@ -615,6 +615,7 @@ async function startServer() {
         method: 'PUT',
         headers,
         body: bodyBuffer.length > 0 ? new Uint8Array(bodyBuffer) : undefined,
+        signal: AbortSignal.timeout(60_000),
       });
 
       const upstreamRange = upstream.headers.get('range');
@@ -649,10 +650,13 @@ async function startServer() {
         objectPath: session.objectPath,
       });
     } catch (err: any) {
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
       console.error('[Vio Upload] Chunk forward error:', sanitizeLogError(err));
-      return res.status(502).json({
-        error: 'Failed to forward upload chunk to Google Cloud Storage.',
-        code: 'GCS_PROXY_ERROR',
+      return res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? 'Google Cloud Storage chunk upload timed out. Please retry to resume from the last committed byte.'
+          : 'Failed to forward upload chunk to Google Cloud Storage.',
+        code: isTimeout ? 'GCS_UPSTREAM_TIMEOUT' : 'GCS_PROXY_ERROR',
       });
     }
   });

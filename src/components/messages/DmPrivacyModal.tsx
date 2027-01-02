@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Ban,
   CheckCircle2,
+  ChevronDown,
   Eye,
   Lock,
   MessageSquare,
@@ -12,11 +13,21 @@ import {
 } from 'lucide-react';
 import { DmMessageRequestSetting, DmPresenceSettings } from '../../types/messages';
 
+export interface DmPrivacyUserSummary {
+  uid: string;
+  name: string;
+  handle?: string;
+}
+
 interface DmPrivacyModalProps {
   open: boolean;
   draft: DmPresenceSettings | null;
   blockedCount: number;
   restrictedCount: number;
+  blockedUsers?: DmPrivacyUserSummary[];
+  restrictedUsers?: DmPrivacyUserSummary[];
+  onUnblockUser?: (uid: string) => void;
+  onUnrestrictUser?: (uid: string) => void;
   saving: boolean;
   onChange: (next: DmPresenceSettings) => void;
   onClose: () => void;
@@ -44,7 +55,7 @@ const SwitchRow: React.FC<SwitchRowProps> = ({
     aria-checked={checked}
     disabled={disabled}
     onClick={() => !disabled && onToggle(!checked)}
-    className={`w-full flex items-center justify-between gap-4 py-3 text-left group ${
+    className={`w-full min-h-[48px] flex items-center justify-between gap-4 py-3 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50 rounded-lg ${
       disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
     }`}
   >
@@ -58,8 +69,8 @@ const SwitchRow: React.FC<SwitchRowProps> = ({
       }`}
     >
       <span
-        className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow-sm transition-transform ${
-          checked ? 'translate-x-[22px]' : 'translate-x-[3px]'
+        className={`inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow-sm transition-transform ${
+          checked ? 'translate-x-[23px]' : 'translate-x-[3px]'
         }`}
       />
     </span>
@@ -77,11 +88,16 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
   draft,
   blockedCount,
   restrictedCount,
+  blockedUsers = [],
+  restrictedUsers = [],
+  onUnblockUser,
+  onUnrestrictUser,
   saving,
   onChange,
   onClose,
   onSave,
 }) => {
+  const [expandedList, setExpandedList] = useState<'none' | 'blocked' | 'restricted'>('none');
   if (!open || !draft) return null;
 
   const showOnline = draft.showOnlineStatus !== false && draft.showActivityStatus !== false;
@@ -133,8 +149,8 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-[#155EEF] dark:text-[#00CFE8]" />
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--ink-medium)]">
-                Message Privacy
+              <h4 className="text-xs font-bold text-[var(--ink-medium)]">
+                Message privacy
               </h4>
             </div>
 
@@ -151,7 +167,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
                         onClick={() =>
                           onChange({ ...draft, allowMessageRequests: opt.value })
                         }
-                        className={`rounded-xl border px-2 py-2 text-center transition-all cursor-pointer ${
+                        className={`min-h-[40px] rounded-xl border px-2 py-2 text-center transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50 ${
                           active
                             ? 'border-[#155EEF] bg-[#155EEF]/12 text-[#155EEF] dark:text-[#00CFE8] font-bold'
                             : 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--ink-medium)] hover:text-[var(--ink)] font-medium'
@@ -200,7 +216,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
                         key={opt.value}
                         type="button"
                         onClick={() => onChange({ ...draft, allowGroupInvites: opt.value })}
-                        className={`rounded-xl border px-2 py-2 text-center transition-all cursor-pointer ${
+                        className={`min-h-[40px] rounded-xl border px-2 py-2 text-center transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#713BFF]/50 ${
                           active
                             ? 'border-[#713BFF] bg-[#713BFF]/12 text-[#713BFF] dark:text-[#00CFE8] font-bold'
                             : 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--ink-medium)] hover:text-[var(--ink)] font-medium'
@@ -222,8 +238,8 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <Eye className="h-4 w-4 text-[#713BFF] dark:text-[#00CFE8]" />
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--ink-medium)]">
-                Online Privacy
+              <h4 className="text-xs font-bold text-[var(--ink-medium)]">
+                Online privacy
               </h4>
             </div>
 
@@ -282,32 +298,128 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
           {/* C. Safety summary & Data Protection */}
           <section className="space-y-3">
             <div className="flex items-center gap-2">
-              <Lock className="h-4 w-4 text-[#00CFE8]" />
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[var(--ink-medium)]">
-                Security &amp; Data Protection
+              <Lock className="h-4 w-4 text-[#155EEF] dark:text-[#00CFE8]" />
+              <h4 className="text-xs font-bold text-[var(--ink-medium)]">
+                Security &amp; data protection
               </h4>
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-3 flex items-center gap-2.5">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-rose-500/12 text-rose-500">
-                  <Ban className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-extrabold text-[var(--ink)]">{blockedCount}</div>
-                  <div className="text-[11px] text-[var(--ink-medium)] truncate">Blocked users</div>
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedList((prev) => (prev === 'blocked' ? 'none' : 'blocked'))
+                }
+                className={`rounded-2xl border px-3.5 py-3 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                  expandedList === 'blocked'
+                    ? 'border-rose-500/40 bg-rose-500/8'
+                    : 'border-[var(--border-subtle)] bg-[var(--surface)] hover:bg-[var(--card-hover)]/60'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-rose-500/12 text-rose-500">
+                    <Ban className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-extrabold tabular-nums text-[var(--ink)]">{blockedCount}</div>
+                    <div className="text-[11px] text-[var(--ink-medium)] truncate">Blocked users</div>
+                  </div>
                 </div>
-              </div>
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-3 flex items-center gap-2.5">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/12 text-amber-500">
-                  <UserMinus className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-extrabold text-[var(--ink)]">{restrictedCount}</div>
-                  <div className="text-[11px] text-[var(--ink-medium)] truncate">Restricted (private)</div>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 text-[var(--ink-medium)] transition-transform ${
+                    expandedList === 'blocked' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedList((prev) => (prev === 'restricted' ? 'none' : 'restricted'))
+                }
+                className={`rounded-2xl border px-3.5 py-3 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                  expandedList === 'restricted'
+                    ? 'border-amber-500/40 bg-amber-500/8'
+                    : 'border-[var(--border-subtle)] bg-[var(--surface)] hover:bg-[var(--card-hover)]/60'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/12 text-amber-500">
+                    <UserMinus className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-extrabold tabular-nums text-[var(--ink)]">{restrictedCount}</div>
+                    <div className="text-[11px] text-[var(--ink-medium)] truncate">Restricted</div>
+                  </div>
                 </div>
-              </div>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 text-[var(--ink-medium)] transition-transform ${
+                    expandedList === 'restricted' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
             </div>
+
+            {expandedList === 'blocked' && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-3 space-y-2">
+                <div className="text-[11px] font-bold text-[var(--ink-medium)]">Blocked accounts</div>
+                {blockedUsers.length === 0 ? (
+                  <p className="text-xs text-[var(--ink-medium)] py-1">No blocked users.</p>
+                ) : (
+                  <div className="divide-y divide-[var(--border-subtle)]/70">
+                    {blockedUsers.map((u) => (
+                      <div key={u.uid} className="flex items-center justify-between gap-2 py-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[var(--ink)] truncate">{u.name}</div>
+                          {u.handle && (
+                            <div className="text-[10px] text-[var(--ink-medium)] truncate">{u.handle}</div>
+                          )}
+                        </div>
+                        {onUnblockUser && (
+                          <button
+                            type="button"
+                            onClick={() => onUnblockUser(u.uid)}
+                            className="rounded-lg border border-rose-500/30 px-2.5 py-1 text-[11px] font-semibold text-rose-500 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                          >
+                            Unblock
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {expandedList === 'restricted' && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-3 space-y-2">
+                <div className="text-[11px] font-bold text-[var(--ink-medium)]">Restricted accounts (private)</div>
+                {restrictedUsers.length === 0 ? (
+                  <p className="text-xs text-[var(--ink-medium)] py-1">No restricted users.</p>
+                ) : (
+                  <div className="divide-y divide-[var(--border-subtle)]/70">
+                    {restrictedUsers.map((u) => (
+                      <div key={u.uid} className="flex items-center justify-between gap-2 py-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[var(--ink)] truncate">{u.name}</div>
+                          {u.handle && (
+                            <div className="text-[10px] text-[var(--ink-medium)] truncate">{u.handle}</div>
+                          )}
+                        </div>
+                        {onUnrestrictUser && (
+                          <button
+                            type="button"
+                            onClick={() => onUnrestrictUser(u.uid)}
+                            className="rounded-lg border border-amber-500/30 px-2.5 py-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer shrink-0"
+                          >
+                            Unrestrict
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="rounded-2xl border border-[#155EEF]/20 bg-[#155EEF]/6 dark:bg-[#155EEF]/10 p-3.5 space-y-2 text-xs text-[var(--ink-medium)] leading-relaxed">
               <div className="flex items-start gap-2 text-[var(--ink)] font-semibold">
@@ -332,7 +444,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] hover:bg-[var(--card-hover)] px-4 py-2 text-xs font-semibold text-[var(--ink)] cursor-pointer"
+            className="min-h-[40px] rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] hover:bg-[var(--card-hover)] px-4 py-2 text-xs font-semibold text-[var(--ink)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
           >
             Cancel
           </button>
@@ -340,7 +452,7 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
             type="button"
             disabled={saving}
             onClick={onSave}
-            className="rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-5 py-2 text-xs font-bold text-white shadow-sm cursor-pointer disabled:opacity-50"
+            className="min-h-[40px] rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-5 py-2 text-xs font-bold text-white shadow-sm cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
           >
             {saving ? 'Saving...' : 'Save Settings'}
           </button>

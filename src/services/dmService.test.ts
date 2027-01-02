@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 import {
   canUserSendMessageRequest,
+  classifyDmStorageError,
+  classifyDmStorageErrorDetail,
   computeTotalUnreadDmCount,
   createDefaultPresence,
   deriveMessageDeliveryState,
   DmRateLimiter,
+  DmStorageUploadError,
+  formatExpiryCountdown,
   formatMessagePreview,
   formatPresenceLabel,
   getDirectConversationId,
   getDmBlockDocId,
+  getDocumentTypeLabel,
+  getMessageExpiresAtMs,
+  groupMessageReactions,
+  isMessageExpired,
   isOtherUserTyping,
+  isSafeMediaUrl,
   isValidDmId,
   sanitizeDmText,
   validateDmAudioFile,
@@ -268,5 +277,125 @@ assert.equal(formatFileSize(2048), '2.0 KB');
 assert.equal(formatFileSize(2 * 1024 * 1024), '2.0 MB');
 assert.equal(formatMessagePreview('audio', ''), '🎤 Voice message');
 assert.equal(formatMessagePreview('document', 'report.pdf'), '📎 report.pdf');
+
+// 13. Grouped reactions with counts & current user flag
+const grouped = groupMessageReactions(
+  { userA: '❤️', userB: '❤️', userC: '🔥', userD: '' },
+  'userA'
+);
+assert.deepEqual(grouped, [
+  { emoji: '❤️', count: 2, reactedByMe: true, userIds: ['userA', 'userB'] },
+  { emoji: '🔥', count: 1, reactedByMe: false, userIds: ['userC'] },
+]);
+assert.deepEqual(groupMessageReactions(undefined, 'userA'), []);
+
+// 14. Disappearing message expiry parsing & countdown
+const expNow = 1_700_000_000_000;
+assert.equal(getMessageExpiresAtMs({ expiresAt: undefined }), null);
+assert.equal(getMessageExpiresAtMs({ expiresAt: expNow + 5000 }), expNow + 5000);
+assert.equal(
+  getMessageExpiresAtMs({ expiresAt: { toMillis: () => expNow + 10_000 } }),
+  expNow + 10_000
+);
+assert.equal(isMessageExpired({ expiresAt: expNow - 1 }, expNow), true);
+assert.equal(isMessageExpired({ expiresAt: expNow + 60_000 }, expNow), false);
+assert.equal(formatExpiryCountdown(expNow - 10, expNow), 'Expired');
+assert.equal(formatExpiryCountdown(expNow + 30 * 60_000, expNow), '30m left');
+assert.equal(formatExpiryCountdown(expNow + 5 * 3_600_000, expNow), '5h left');
+assert.equal(formatExpiryCountdown(expNow + 4 * 86_400_000, expNow), '4d left');
+
+// 15. Safe media URLs, document type labels & Spark Storage error classification
+assert.equal(isSafeMediaUrl('https://firebasestorage.googleapis.com/v0/b/x/o/y.png'), true);
+assert.equal(isSafeMediaUrl('http://insecure.example.com/a.png'), false);
+assert.equal(isSafeMediaUrl('javascript:alert(1)'), false);
+assert.equal(isSafeMediaUrl('data:text/html,<script>alert(1)</script>'), false);
+assert.equal(isSafeMediaUrl('blob:https://app.local/123', false), false);
+assert.equal(isSafeMediaUrl('blob:https://app.local/123', true), true);
+
+assert.equal(getDocumentTypeLabel('application/pdf', 'a.pdf'), 'PDF');
+assert.equal(
+  getDocumentTypeLabel('application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'doc.docx'),
+  'DOCX'
+);
+assert.equal(getDocumentTypeLabel('', 'notes.csv'), 'CSV');
+assert.equal(getDocumentTypeLabel('', 'noext'), 'FILE');
+
+assert.match(
+  classifyDmStorageError({ code: 'storage/bucket-not-found' }, 'audio'),
+  /spark free plan|not provisioned/i
+);
+assert.match(
+  classifyDmStorageError({ code: 'storage/unauthorized' }, 'document'),
+  /permissions/i
+);
+assert.match(
+  classifyDmStorageError({ code: 'storage/quota-exceeded' }, 'media'),
+  /quota/i
+);
+assert.match(
+  classifyDmStorageError(new Error('network offline'), 'audio'),
+  /internet connection/i
+);
+
+// 16. Structured storage error classification & retryable gating
+const bucketErr = classifyDmStorageErrorDetail({ code: 'storage/bucket-not-found' }, 'media');
+assert.equal(bucketErr.category, 'bucket_unavailable');
+assert.equal(bucketErr.retryable, false);
+
+const unknownStorageErr = classifyDmStorageErrorDetail(
+  { code: 'storage/unknown', message: 'Firebase Storage: An unknown error occurred.' },
+  'media'
+);
+assert.equal(unknownStorageErr.category, 'bucket_unavailable');
+assert.equal(unknownStorageErr.retryable, false);
+
+const corsErr = classifyDmStorageErrorDetail(new Error('CORS policy blocked upload'), 'document');
+assert.equal(corsErr.category, 'bucket_unavailable');
+assert.equal(corsErr.retryable, false);
+
+const authErr = classifyDmStorageErrorDetail({ code: 'storage/unauthorized' }, 'document');
+assert.equal(authErr.category, 'permission_denied');
+assert.equal(authErr.retryable, false);
+
+const quotaErr = classifyDmStorageErrorDetail({ code: 'storage/quota-exceeded' }, 'media');
+assert.equal(quotaErr.category, 'quota_exceeded');
+assert.equal(quotaErr.retryable, false);
+
+const cancelErr = classifyDmStorageErrorDetail({ code: 'storage/canceled' }, 'media');
+assert.equal(cancelErr.category, 'cancelled');
+assert.equal(cancelErr.retryable, false);
+
+const netErr = classifyDmStorageErrorDetail({ code: 'storage/retry-limit-exceeded' }, 'media');
+assert.equal(netErr.category, 'network');
+assert.equal(netErr.retryable, true);
+
+const offlineRetryErr = classifyDmStorageErrorDetail(
+  { code: 'storage/retry-limit-exceeded' },
+  'media',
+  { isOnline: false }
+);
+assert.equal(offlineRetryErr.category, 'network');
+assert.equal(offlineRetryErr.retryable, true);
+
+const onlineRetryErr = classifyDmStorageErrorDetail(
+  { code: 'storage/retry-limit-exceeded' },
+  'media',
+  { isOnline: true }
+);
+assert.equal(onlineRetryErr.category, 'bucket_unavailable');
+assert.equal(onlineRetryErr.retryable, false);
+
+const wrappedRetry = new DmStorageUploadError(netErr);
+assert.equal(
+  classifyDmStorageErrorDetail(wrappedRetry, 'media', { isOnline: true }).category,
+  'bucket_unavailable'
+);
+assert.equal(
+  classifyDmStorageErrorDetail(wrappedRetry, 'media', { isOnline: true }).retryable,
+  false
+);
+
+const wrapped = new DmStorageUploadError(bucketErr);
+assert.deepEqual(classifyDmStorageErrorDetail(wrapped, 'media'), bucketErr);
 
 console.log('All dmService unit tests passed.');

@@ -8,7 +8,9 @@ export type DmChatThemeId =
   | 'rose_quartz'
   | 'royal_aurora'
   | 'midnight_navy'
-  | 'sunset_pulse';
+  | 'light_minimal'
+  | 'sunset_pulse'
+  | 'custom';
 
 export interface DmChatTheme {
   id: DmChatThemeId;
@@ -80,14 +82,25 @@ export const DM_CHAT_THEMES: readonly DmChatTheme[] = [
   },
   {
     id: 'midnight_navy',
-    name: 'Slate',
-    description: 'Deep Minimal Navy',
+    name: 'Dark Navy',
+    description: 'Deep VIO Navy',
     gradientClass: 'bg-[#1E293B] text-white',
-    swatchStyle: 'linear-gradient(135deg, #0F172A 0%, #334155 100%)',
+    swatchStyle: 'linear-gradient(135deg, #080D1C 0%, #24344D 100%)',
+    accentHex: '#080D1C',
+    headerTintClass: '',
+    threadBgClass: 'bg-[#0C1324] text-[#F5F7FC]',
+    incomingBubbleClass: 'bg-[#161F36] text-[#F5F7FC] border border-white/10',
+  },
+  {
+    id: 'light_minimal',
+    name: 'Light',
+    description: 'Crisp Bright Slate',
+    gradientClass: 'bg-[#0F172A] text-white',
+    swatchStyle: 'linear-gradient(135deg, #F8FAFC 0%, #CBD5E1 100%)',
     accentHex: '#334155',
     headerTintClass: '',
-    threadBgClass: 'bg-slate-50/70 dark:bg-[#080D1C]',
-    incomingBubbleClass: 'bg-white dark:bg-[#131A2D] text-[var(--ink)] border border-slate-500/15',
+    threadBgClass: 'bg-[#F8FAFC] text-[#0B0F1A]',
+    incomingBubbleClass: 'bg-white text-[#0B0F1A] border border-slate-200 shadow-2xs',
   },
   {
     id: 'sunset_pulse',
@@ -100,7 +113,45 @@ export const DM_CHAT_THEMES: readonly DmChatTheme[] = [
     threadBgClass: 'bg-orange-50/45 dark:bg-[#170F0B]',
     incomingBubbleClass: 'bg-white dark:bg-[#231711] text-[var(--ink)] border border-orange-500/15',
   },
+  {
+    id: 'custom',
+    name: 'Custom',
+    description: 'Your Accent Color',
+    gradientClass: 'bg-[#155EEF] text-white',
+    swatchStyle: 'conic-gradient(#155EEF, #713BFF, #00CFE8, #155EEF)',
+    accentHex: '#155EEF',
+    headerTintClass: '',
+    threadBgClass: 'bg-[var(--bg)]',
+    incomingBubbleClass: 'bg-[var(--surface)] text-[var(--ink)] border border-[var(--border-subtle)]/70',
+  },
 ] as const;
+
+export const DM_CUSTOM_THEME_SWATCHES: readonly string[] = [
+  '#155EEF',
+  '#713BFF',
+  '#00CFE8',
+  '#0F766E',
+  '#BE3B69',
+  '#B45309',
+  '#4338CA',
+  '#1E293B',
+];
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function isValidHexColor(hex?: string | null): hex is string {
+  return typeof hex === 'string' && HEX_COLOR_RE.test(hex.trim());
+}
+
+export function getReadableTextColor(hex: string): '#FFFFFF' | '#080D1C' {
+  if (!isValidHexColor(hex)) return '#FFFFFF';
+  const clean = hex.trim().slice(1);
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.62 ? '#080D1C' : '#FFFFFF';
+}
 
 export const DM_STICKER_LIST: readonly string[] = [
   '❤️',
@@ -121,8 +172,25 @@ export const DM_STICKER_LIST: readonly string[] = [
   '🚀',
 ];
 
-export type DisappearingMode = 'off' | '24h' | '7d';
+export type DisappearingMode = 'off' | '24h' | '7d' | '30d';
 export type DmInboxFilter = 'all' | 'unread' | 'unanswered';
+
+export const DM_DISAPPEARING_OPTIONS: readonly {
+  id: DisappearingMode;
+  label: string;
+  shortLabel: string;
+  durationMs: number | null;
+  serverRuleSupported: boolean;
+}[] = [
+  { id: 'off', label: 'Off', shortLabel: 'Off', durationMs: null, serverRuleSupported: true },
+  { id: '24h', label: '24 hours', shortLabel: '24h', durationMs: 24 * 60 * 60 * 1000, serverRuleSupported: true },
+  { id: '7d', label: '7 days', shortLabel: '7d', durationMs: 7 * 24 * 60 * 60 * 1000, serverRuleSupported: true },
+  { id: '30d', label: '30 days', shortLabel: '30d', durationMs: 30 * 24 * 60 * 60 * 1000, serverRuleSupported: false },
+];
+
+export function getDisappearingDurationMs(mode: DisappearingMode): number | null {
+  return DM_DISAPPEARING_OPTIONS.find((o) => o.id === mode)?.durationMs ?? null;
+}
 
 export interface LocalDmNote {
   text: string;
@@ -157,13 +225,23 @@ export interface CallCardDisplay {
 }
 
 const THEME_STORAGE_PREFIX = 'vio_dm_theme_';
+const THEME_CUSTOM_STORAGE_PREFIX = 'vio_dm_theme_custom_';
 const DISAPPEARING_STORAGE_PREFIX = 'vio_dm_disappear_';
 const RESTRICTED_STORAGE_PREFIX = 'vio_dm_restricted_';
 const DRAFTS_STORAGE_PREFIX = 'vio_dm_drafts_';
 const LOCAL_NOTE_STORAGE_PREFIX = 'vio_dm_local_note_';
 
-export function getDmChatTheme(themeId?: string | null): DmChatTheme {
-  return DM_CHAT_THEMES.find((t) => t.id === themeId) || DM_CHAT_THEMES[0];
+export function getDmChatTheme(themeId?: string | null, customHex?: string | null): DmChatTheme {
+  const base = DM_CHAT_THEMES.find((t) => t.id === themeId) || DM_CHAT_THEMES[0];
+  if (base.id === 'custom' && isValidHexColor(customHex)) {
+    const cleanHex = customHex.trim().toUpperCase();
+    return {
+      ...base,
+      accentHex: cleanHex,
+      swatchStyle: `linear-gradient(135deg, ${cleanHex} 0%, ${cleanHex}CC 100%)`,
+    };
+  }
+  return base;
 }
 
 export function loadChatThemeId(conversationId: string): DmChatThemeId {
@@ -184,10 +262,29 @@ export function saveChatThemeId(conversationId: string, themeId: DmChatThemeId):
   }
 }
 
+export function loadCustomChatThemeColor(conversationId: string): string {
+  try {
+    const raw = localStorage.getItem(`${THEME_CUSTOM_STORAGE_PREFIX}${conversationId}`);
+    if (isValidHexColor(raw)) return raw.trim().toUpperCase();
+  } catch {
+    // storage unavailable
+  }
+  return '#155EEF';
+}
+
+export function saveCustomChatThemeColor(conversationId: string, hex: string): void {
+  if (!isValidHexColor(hex)) return;
+  try {
+    localStorage.setItem(`${THEME_CUSTOM_STORAGE_PREFIX}${conversationId}`, hex.trim().toUpperCase());
+  } catch {
+    // storage unavailable
+  }
+}
+
 export function loadDisappearingSetting(conversationId: string): DisappearingMode {
   try {
     const raw = localStorage.getItem(`${DISAPPEARING_STORAGE_PREFIX}${conversationId}`);
-    if (raw === '24h' || raw === '7d' || raw === 'off') return raw;
+    if (raw === '24h' || raw === '7d' || raw === '30d' || raw === 'off') return raw;
   } catch {
     // storage unavailable
   }
@@ -354,28 +451,48 @@ export const DM_NOTE_QUICK_CHIPS: readonly string[] = [
 ];
 
 const PINNED_STORAGE_PREFIX = 'vio_dm_pinned_';
+const PINNED_LIST_STORAGE_PREFIX = 'vio_dm_pinned_list_';
 
-export function loadPinnedMessageId(conversationId: string): string | null {
-  if (!conversationId) return null;
+export function loadPinnedMessageIds(conversationId: string): string[] {
+  if (!conversationId) return [];
   try {
-    const val = localStorage.getItem(`${PINNED_STORAGE_PREFIX}${conversationId}`);
-    return val && val.trim().length > 0 ? val : null;
+    const raw = localStorage.getItem(`${PINNED_LIST_STORAGE_PREFIX}${conversationId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(0, 20);
+      }
+    }
+    const legacy = localStorage.getItem(`${PINNED_STORAGE_PREFIX}${conversationId}`);
+    if (legacy && legacy.trim().length > 0) return [legacy.trim()];
   } catch {
-    return null;
+    // ignore malformed value
   }
+  return [];
 }
 
-export function savePinnedMessageId(conversationId: string, messageId: string | null): void {
+export function savePinnedMessageIds(conversationId: string, messageIds: string[]): void {
   if (!conversationId) return;
+  const deduped = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean))).slice(0, 20);
   try {
-    if (!messageId) {
+    if (deduped.length === 0) {
+      localStorage.removeItem(`${PINNED_LIST_STORAGE_PREFIX}${conversationId}`);
       localStorage.removeItem(`${PINNED_STORAGE_PREFIX}${conversationId}`);
     } else {
-      localStorage.setItem(`${PINNED_STORAGE_PREFIX}${conversationId}`, messageId);
+      localStorage.setItem(`${PINNED_LIST_STORAGE_PREFIX}${conversationId}`, JSON.stringify(deduped));
+      localStorage.setItem(`${PINNED_STORAGE_PREFIX}${conversationId}`, deduped[0]);
     }
   } catch {
     // storage unavailable
   }
+}
+
+export function loadPinnedMessageId(conversationId: string): string | null {
+  return loadPinnedMessageIds(conversationId)[0] || null;
+}
+
+export function savePinnedMessageId(conversationId: string, messageId: string | null): void {
+  savePinnedMessageIds(conversationId, messageId ? [messageId] : []);
 }
 
 export function loadAllChatThemeIds(conversationIds: string[]): Record<string, DmChatThemeId> {
@@ -609,3 +726,140 @@ export function isSingleEmojiMessage(text: string): boolean {
   if (!trimmed || trimmed.length > 10) return false;
   return /^(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*){1,2}$/u.test(trimmed);
 }
+
+export type MicPermissionErrorKind =
+  | 'unsupported'
+  | 'insecure'
+  | 'dismissed'
+  | 'denied'
+  | 'unavailable'
+  | 'busy'
+  | 'empty'
+  | 'unknown';
+
+export interface MicPermissionErrorDetail {
+  kind: MicPermissionErrorKind;
+  title: string;
+  message: string;
+  canRetry: boolean;
+  showSettingsHint: boolean;
+}
+
+export function classifyMicPermissionError(
+  err: unknown,
+  options?: {
+    permissionState?: 'granted' | 'prompt' | 'denied' | 'unknown';
+    attemptCount?: number;
+  }
+): MicPermissionErrorDetail {
+  const rawName = String((err as { name?: unknown } | null)?.name || '');
+  const rawMessage =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : String(err || '');
+  const msgLower = rawMessage.toLowerCase();
+  const permState = options?.permissionState ?? 'unknown';
+  const attempts = options?.attemptCount ?? 0;
+
+  if (rawName === 'UnsupportedBrowserError' || msgLower.includes('not supported')) {
+    return {
+      kind: 'unsupported',
+      title: 'Voice recording unavailable',
+      message:
+        'This browser or device does not support microphone recording (MediaDevices / MediaRecorder).',
+      canRetry: false,
+      showSettingsHint: false,
+    };
+  }
+
+  if (
+    rawName === 'SecurityError' ||
+    msgLower.includes('secure context') ||
+    msgLower.includes('https')
+  ) {
+    return {
+      kind: 'insecure',
+      title: 'Secure connection required',
+      message:
+        'Microphone recording requires HTTPS or a trusted Android app origin. Open VIO Streaming over HTTPS and try again.',
+      canRetry: false,
+      showSettingsHint: false,
+    };
+  }
+
+  if (rawName === 'NotAllowedError' || rawName === 'PermissionDeniedError') {
+    const looksDismissed =
+      msgLower.includes('dismissed') ||
+      msgLower.includes('canceled') ||
+      msgLower.includes('cancelled') ||
+      (permState === 'prompt' && !msgLower.includes('system') && attempts <= 1);
+
+    if (looksDismissed && permState !== 'denied') {
+      return {
+        kind: 'dismissed',
+        title: 'Microphone prompt dismissed',
+        message:
+          'You closed the microphone permission dialog before choosing Allow. Tap Retry when you are ready to record.',
+        canRetry: true,
+        showSettingsHint: false,
+      };
+    }
+
+    return {
+      kind: 'denied',
+      title: 'Microphone access blocked',
+      message:
+        'Microphone permission is denied. Enable Microphone in your browser Site settings or Android App info → Permissions → Microphone, then tap Retry.',
+      canRetry: attempts < 3,
+      showSettingsHint: true,
+    };
+  }
+
+  if (
+    rawName === 'NotFoundError' ||
+    rawName === 'DevicesNotFoundError' ||
+    rawName === 'OverconstrainedError'
+  ) {
+    return {
+      kind: 'unavailable',
+      title: 'No microphone available',
+      message:
+        'No working microphone was detected on this device. Connect or enable a microphone and try again.',
+      canRetry: true,
+      showSettingsHint: false,
+    };
+  }
+
+  if (
+    rawName === 'NotReadableError' ||
+    rawName === 'TrackStartError' ||
+    rawName === 'AbortError'
+  ) {
+    return {
+      kind: 'busy',
+      title: 'Microphone is busy',
+      message:
+        'Another app, call, or tab is currently using the microphone. Close it and tap Retry.',
+      canRetry: true,
+      showSettingsHint: false,
+    };
+  }
+
+  if (rawName === 'EmptyAudioError') {
+    return {
+      kind: 'empty',
+      title: 'No audio captured',
+      message:
+        'No audio was recorded. Hold on a moment after tapping Record and make sure the microphone is not muted.',
+      canRetry: true,
+      showSettingsHint: false,
+    };
+  }
+
+  return {
+    kind: 'unknown',
+    title: 'Could not start recording',
+    message: rawMessage.trim() || 'Could not start voice recording on this device.',
+    canRetry: attempts < 3,
+    showSettingsHint: false,
+  };
+}
+

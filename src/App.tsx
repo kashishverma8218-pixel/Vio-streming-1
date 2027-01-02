@@ -221,6 +221,7 @@ function MainApp() {
   const [dmBlockedUserIds, setDmBlockedUserIds] = useState<Set<string>>(new Set());
   const [dmMyPresence, setDmMyPresence] = useState<DmPresenceSettings | null>(null);
   const [dmInitialConvId, setDmInitialConvId] = useState<string | null>(null);
+  const [dmThreadActive, setDmThreadActive] = useState(false);
   const [shareToDmContent, setShareToDmContent] = useState<DmSharedContent | null>(null);
   const [dmToast, setDmToast] = useState<DmIncomingNotification | null>(null);
   const seenDmMessageIdsRef = useRef<Set<string>>(new Set());
@@ -229,6 +230,7 @@ function MainApp() {
   const notifInitializedRef = useRef<boolean>(false);
   const dmBlockedUserIdsRef = useRef<Set<string>>(new Set());
   const dmMyPresenceRef = useRef<DmPresenceSettings | null>(null);
+  const dmBackHandlerRef = useRef<(() => boolean) | null>(null);
   const currentPageRef = useRef(currentPage);
 
   // 24-Hour Stories State (Firestore real-time + rules-enforced privacy, zero mock data)
@@ -532,16 +534,31 @@ function MainApp() {
       setDmMyPresence(pres);
     });
 
-    // Online / last-seen presence heartbeat
-    void saveDmPresenceAndPrivacy(uid, { online: true, lastSeen: Date.now() }).catch(() => {});
+    // Online / last-seen presence heartbeat (respects privacy flags and deduplicates writes to save Spark quota)
+    let lastSentOnline: boolean | null = null;
+    const syncPresenceOnline = (isVisible: boolean) => {
+      const prefs = dmMyPresenceRef.current;
+      const allowOnline =
+        prefs?.showActivityStatus !== false && prefs?.showOnlineStatus !== false;
+      const allowLastActive =
+        prefs?.showActivityStatus !== false && prefs?.showLastActive !== false;
+      const effectiveOnline = isVisible && allowOnline;
+      if (lastSentOnline === effectiveOnline) return;
+      lastSentOnline = effectiveOnline;
+      const payload: { online: boolean; lastSeen?: number } = { online: effectiveOnline };
+      if (allowLastActive) {
+        payload.lastSeen = Date.now();
+      }
+      void saveDmPresenceAndPrivacy(uid, payload).catch(() => {
+        if (lastSentOnline === effectiveOnline) lastSentOnline = null;
+      });
+    };
+    syncPresenceOnline(document.visibilityState === 'visible');
     const onVisibility = () => {
-      void saveDmPresenceAndPrivacy(uid, {
-        online: document.visibilityState === 'visible',
-        lastSeen: Date.now(),
-      }).catch(() => {});
+      syncPresenceOnline(document.visibilityState === 'visible');
     };
     const onUnload = () => {
-      void saveDmPresenceAndPrivacy(uid, { online: false, lastSeen: Date.now() }).catch(() => {});
+      syncPresenceOnline(false);
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('beforeunload', onUnload);
@@ -933,6 +950,9 @@ function MainApp() {
       }
       if (mobileMenuOpen) {
         setMobileMenuOpen(false);
+        return true;
+      }
+      if (dmBackHandlerRef.current && dmBackHandlerRef.current()) {
         return true;
       }
       if (currentPage !== 'home') {
@@ -3027,9 +3047,13 @@ function MainApp() {
             currentPage === 'reels'
               ? 'flex-1 min-w-0 h-[calc(100dvh-3.75rem-env(safe-area-inset-bottom))] md:h-[calc(100dvh-3.5rem-env(safe-area-inset-top))] overflow-hidden'
               : currentPage === 'home'
-              ? 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top)-3.75rem-env(safe-area-inset-bottom))] overflow-hidden md:h-auto md:overflow-visible md:pb-[var(--vio-ad-banner-height,0px)]'
+              ? homeSwipePane === 'dm' && dmThreadActive
+                ? 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top))] overflow-hidden md:h-auto md:overflow-visible md:pb-[var(--vio-ad-banner-height,0px)]'
+                : 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top)-3.75rem-env(safe-area-inset-bottom))] overflow-hidden md:h-auto md:overflow-visible md:pb-[var(--vio-ad-banner-height,0px)]'
               : currentPage === 'messages'
-              ? 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top)-3.75rem-env(safe-area-inset-bottom))] overflow-hidden md:h-[calc(100dvh-3.5rem-env(safe-area-inset-top))]'
+              ? dmThreadActive
+                ? 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top))] overflow-hidden'
+                : 'flex-1 min-w-0 h-[calc(100dvh-3.5rem-env(safe-area-inset-top)-3.75rem-env(safe-area-inset-bottom))] overflow-hidden md:h-[calc(100dvh-3.5rem-env(safe-area-inset-top))]'
               : 'flex-1 min-w-0 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-0'
           }
         >
@@ -3233,6 +3257,10 @@ function MainApp() {
                           setCurrentPage('reels');
                         }}
                         onStartCall={callManager.startCall}
+                        onThreadOpenChange={setDmThreadActive}
+                        onRegisterBackHandler={(fn) => {
+                          dmBackHandlerRef.current = fn;
+                        }}
                       />
                     </div>
                   </div>
@@ -3669,6 +3697,10 @@ function MainApp() {
                 setCurrentPage('reels');
               }}
               onStartCall={callManager.startCall}
+              onThreadOpenChange={setDmThreadActive}
+              onRegisterBackHandler={(fn) => {
+                dmBackHandlerRef.current = fn;
+              }}
             />
           )}
 
@@ -3858,7 +3890,8 @@ function MainApp() {
         />
       )}
 
-      {/* Mobile 5-Tab Bottom Navigation Bar (Hidden on desktop) */}
+      {/* Mobile 5-Tab Bottom Navigation Bar (Hidden on desktop and inside active DM thread) */}
+      {!(dmThreadActive && (currentPage === 'messages' || (currentPage === 'home' && homeSwipePane === 'dm'))) && (
       <MobileBottomNav
         currentPage={currentPage}
         unreadDmCount={unreadDmCount}
@@ -3890,6 +3923,7 @@ function MainApp() {
         }
         onCreateSheetOpenChange={setMobileCreateSheetOpen}
       />
+      )}
 
       {/* Modals & Dialogs */}
       <CreateVideoModal

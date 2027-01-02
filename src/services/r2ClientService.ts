@@ -149,11 +149,13 @@ function uploadBlobWithProgress(
   body: Blob,
   contentType: string | null,
   signal: AbortSignal | undefined,
-  onProgress: (loaded: number) => void
+  onProgress: (loaded: number) => void,
+  timeoutMs: number = 90_000
 ): Promise<{ etag: string | null }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url, true);
+    xhr.timeout = timeoutMs;
     if (contentType) {
       xhr.setRequestHeader('Content-Type', contentType);
     }
@@ -180,12 +182,25 @@ function uploadBlobWithProgress(
         const etag = xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag');
         resolve({ etag });
       } else {
-        reject(new Error(`Cloudflare R2 upload rejected (HTTP ${xhr.status}). Check R2 bucket CORS policy.`));
+        reject(
+          Object.assign(
+            new Error(`Cloudflare R2 upload rejected (HTTP ${xhr.status}). Check R2 bucket CORS policy.`),
+            { statusCode: xhr.status }
+          )
+        );
       }
     };
     xhr.onerror = () => {
       cleanup();
       reject(new Error('Network or CORS error uploading directly to Cloudflare R2.'));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(
+        Object.assign(new Error('Cloudflare R2 upload chunk timed out. Check your connection and retry.'), {
+          statusCode: 408,
+        })
+      );
     };
     xhr.onabort = () => {
       cleanup();
@@ -193,6 +208,34 @@ function uploadBlobWithProgress(
     };
     xhr.send(body);
   });
+}
+
+async function uploadBlobWithRetry(
+  url: string,
+  body: Blob,
+  contentType: string | null,
+  signal: AbortSignal | undefined,
+  onProgress: (loaded: number) => void
+): Promise<{ etag: string | null }> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await uploadBlobWithProgress(url, body, contentType, signal, onProgress);
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
+      const status = typeof err?.statusCode === 'number' ? err.statusCode : 0;
+      if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Cloudflare R2 upload interrupted after retries.');
 }
 
 /**
@@ -243,7 +286,7 @@ export async function uploadFileToR2WithProgress(params: {
   );
 
   if (session.mode === 'single') {
-    await uploadBlobWithProgress(
+    await uploadBlobWithRetry(
       session.uploadUrl,
       file,
       session.contentType,
@@ -292,7 +335,7 @@ export async function uploadFileToR2WithProgress(params: {
         'R2 part URL'
       );
 
-      const { etag } = await uploadBlobWithProgress(
+      const { etag } = await uploadBlobWithRetry(
         uploadUrl,
         blobSlice,
         null,

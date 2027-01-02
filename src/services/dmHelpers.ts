@@ -359,3 +359,307 @@ export function createDefaultPresence(uid: string): DmPresenceSettings {
     updatedAt: Date.now(),
   };
 }
+
+export interface GroupedReaction {
+  emoji: string;
+  count: number;
+  reactedByMe: boolean;
+  userIds: string[];
+}
+
+/**
+ * Groups per-user reaction map (uid -> emoji) into emoji pills with counts.
+ */
+export function groupMessageReactions(
+  reactions: Record<string, string> | undefined,
+  currentUserId: string
+): GroupedReaction[] {
+  if (!reactions || typeof reactions !== 'object') return [];
+  const byEmoji = new Map<string, string[]>();
+  for (const [uid, emoji] of Object.entries(reactions)) {
+    if (!uid || typeof emoji !== 'string' || !emoji.trim()) continue;
+    const list = byEmoji.get(emoji) || [];
+    list.push(uid);
+    byEmoji.set(emoji, list);
+  }
+  const result: GroupedReaction[] = [];
+  for (const [emoji, userIds] of byEmoji.entries()) {
+    result.push({
+      emoji,
+      count: userIds.length,
+      reactedByMe: userIds.includes(currentUserId),
+      userIds,
+    });
+  }
+  return result.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    if (a.reactedByMe !== b.reactedByMe) return a.reactedByMe ? -1 : 1;
+    return a.emoji.localeCompare(b.emoji);
+  });
+}
+
+/**
+ * Normalizes a message `expiresAt` field (Firestore Timestamp or epoch ms) into epoch ms.
+ */
+export function getMessageExpiresAtMs(msg: Pick<DmMessage, 'expiresAt'> | null | undefined): number | null {
+  const raw = msg?.expiresAt;
+  if (raw == null) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'object') {
+    if (typeof raw.toMillis === 'function') {
+      const ms = raw.toMillis();
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    if (typeof raw.seconds === 'number' && Number.isFinite(raw.seconds) && raw.seconds > 0) {
+      return raw.seconds * 1000;
+    }
+  }
+  return null;
+}
+
+export function isMessageExpired(
+  msg: Pick<DmMessage, 'expiresAt'> | null | undefined,
+  now = Date.now()
+): boolean {
+  const expMs = getMessageExpiresAtMs(msg);
+  return expMs !== null && expMs <= now;
+}
+
+export function formatExpiryCountdown(expiresAtMs: number | null, now = Date.now()): string {
+  if (!expiresAtMs) return '';
+  const remainingMs = expiresAtMs - now;
+  if (remainingMs <= 0) return 'Expired';
+  const mins = Math.ceil(remainingMs / 60_000);
+  if (mins < 60) return `${mins}m left`;
+  const hrs = Math.ceil(remainingMs / 3_600_000);
+  if (hrs < 48) return `${hrs}h left`;
+  const days = Math.ceil(remainingMs / 86_400_000);
+  return `${days}d left`;
+}
+
+/**
+ * Validates that a dynamic media or document URL uses a safe scheme (`https:` or local `blob:`).
+ */
+export function isSafeMediaUrl(url: string | undefined | null, allowBlob = false): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (allowBlob && trimmed.startsWith('blob:')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Produces a concise human-readable document type label (e.g. PDF, DOCX, CSV).
+ */
+export function getDocumentTypeLabel(mimeType?: string, fileName?: string): string {
+  const mime = (mimeType || '').toLowerCase().trim();
+  if (mime === 'application/pdf') return 'PDF';
+  if (mime === 'text/plain') return 'TXT';
+  if (mime === 'text/csv') return 'CSV';
+  if (mime === 'application/msword') return 'DOC';
+  if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return 'DOCX';
+  if (mime === 'application/vnd.ms-excel') return 'XLS';
+  if (mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') return 'XLSX';
+  if (mime === 'application/vnd.ms-powerpoint') return 'PPT';
+  if (mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return 'PPTX';
+  if (fileName && fileName.includes('.')) {
+    const ext = fileName.split('.').pop()?.toUpperCase();
+    if (ext && /^[A-Z0-9]{2,5}$/.test(ext)) return ext;
+  }
+  return 'FILE';
+}
+
+export type DmStorageErrorCategory =
+  | 'bucket_unavailable'
+  | 'permission_denied'
+  | 'quota_exceeded'
+  | 'cancelled'
+  | 'validation'
+  | 'network'
+  | 'unknown';
+
+export interface DmStorageErrorDetail {
+  category: DmStorageErrorCategory;
+  message: string;
+  retryable: boolean;
+  code?: string;
+}
+
+export class DmStorageUploadError extends Error {
+  readonly detail: DmStorageErrorDetail;
+  readonly code?: string;
+  readonly retryable: boolean;
+  readonly category: DmStorageErrorCategory;
+
+  constructor(detail: DmStorageErrorDetail) {
+    super(detail.message);
+    this.name = 'DmStorageUploadError';
+    this.detail = detail;
+    this.code = detail.code;
+    this.retryable = detail.retryable;
+    this.category = detail.category;
+  }
+}
+
+/**
+ * Classifies Firebase Storage errors into structured metadata including whether a manual retry can reasonably succeed.
+ */
+export function classifyDmStorageErrorDetail(
+  error: unknown,
+  kind: 'media' | 'audio' | 'document' = 'media',
+  options?: { isOnline?: boolean }
+): DmStorageErrorDetail {
+  const label = kind === 'audio' ? 'Voice message' : kind === 'document' ? 'Document' : 'Media';
+
+  if (error instanceof DmStorageUploadError) {
+    // Re-evaluate retry-limit-exceeded if the caller knows the device is actually online
+    // (on Spark Free Plan, a missing Storage bucket often fails CORS preflight until retry limit).
+    if (
+      options?.isOnline === true &&
+      error.detail.category === 'network' &&
+      (error.detail.code || '').toLowerCase().includes('retry-limit-exceeded')
+    ) {
+      return {
+        category: 'bucket_unavailable',
+        code: error.detail.code,
+        retryable: false,
+        message: `${label} upload is currently unavailable: Firebase Storage could not be reached (bucket is not provisioned on the Spark Free Plan). Local preview remains available, and nothing was uploaded.`,
+      };
+    }
+    return error.detail;
+  }
+
+  const rawCode = String((error as { code?: unknown } | null)?.code || '').trim();
+  const code = rawCode.toLowerCase();
+  const rawMsg = error instanceof Error ? error.message : String(error || '');
+  const msg = rawMsg.toLowerCase();
+
+  if (
+    code.includes('bucket-not-found') ||
+    code.includes('no-default-bucket') ||
+    code.includes('project-not-found') ||
+    code.includes('storage/unknown') ||
+    msg.includes('storage/unknown') ||
+    msg.includes('does not exist') ||
+    msg.includes('no bucket') ||
+    msg.includes('bucket not found') ||
+    msg.includes('not provisioned') ||
+    msg.includes('spark free plan') ||
+    msg.includes('billing') ||
+    msg.includes('cors') ||
+    msg.includes('status 404') ||
+    msg.includes('http 404')
+  ) {
+    return {
+      category: 'bucket_unavailable',
+      code: rawCode || undefined,
+      retryable: false,
+      message: `${label} upload is currently unavailable: Firebase Storage is not provisioned on the Spark Free Plan. Local preview remains available, and nothing was uploaded.`,
+    };
+  }
+
+  if (
+    code.includes('unauthorized') ||
+    code.includes('unauthenticated') ||
+    code.includes('permission-denied') ||
+    msg.includes('storage permissions') ||
+    msg.includes('permission')
+  ) {
+    return {
+      category: 'permission_denied',
+      code: rawCode || undefined,
+      retryable: false,
+      message: `${label} upload blocked by Firebase Storage permissions. Verify your sign-in and Storage rules (nothing was uploaded).`,
+    };
+  }
+
+  if (code.includes('quota-exceeded') || msg.includes('quota')) {
+    return {
+      category: 'quota_exceeded',
+      code: rawCode || undefined,
+      retryable: false,
+      message: `${label} upload stopped: Firebase Storage quota exceeded. Nothing was uploaded.`,
+    };
+  }
+
+  if (code.includes('canceled') || msg.includes('cancel')) {
+    return {
+      category: 'cancelled',
+      code: rawCode || undefined,
+      retryable: false,
+      message: `${label} upload cancelled.`,
+    };
+  }
+
+  if (
+    msg.includes('too large') ||
+    msg.includes('unsupported') ||
+    msg.includes('file type') ||
+    msg.includes('must be under') ||
+    msg.includes('please sign in')
+  ) {
+    return {
+      category: 'validation',
+      code: rawCode || undefined,
+      retryable: false,
+      message: rawMsg.trim() || `${label} file could not be validated for upload.`,
+    };
+  }
+
+  if (code.includes('retry-limit-exceeded') && options?.isOnline === true) {
+    return {
+      category: 'bucket_unavailable',
+      code: rawCode || undefined,
+      retryable: false,
+      message: `${label} upload is currently unavailable: Firebase Storage could not be reached (bucket is not provisioned on the Spark Free Plan). Local preview remains available, and nothing was uploaded.`,
+    };
+  }
+
+  if (
+    msg.includes('offline') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('timeout') ||
+    msg.includes('active internet') ||
+    code.includes('retry-limit-exceeded')
+  ) {
+    return {
+      category: 'network',
+      code: rawCode || undefined,
+      retryable: true,
+      message: `${label} upload needs an active internet connection. Please retry when online.`,
+    };
+  }
+
+  if (rawMsg.trim().length > 0) {
+    const looksPermanent =
+      msg.includes('unavailable') || msg.includes('not found') || msg.includes('not configured');
+    return {
+      category: 'unknown',
+      code: rawCode || undefined,
+      retryable: !looksPermanent,
+      message: rawMsg.trim(),
+    };
+  }
+
+  return {
+    category: 'unknown',
+    code: rawCode || undefined,
+    retryable: false,
+    message: `${label} upload is currently unavailable because cloud storage could not be reached.`,
+  };
+}
+
+/**
+ * Translates Firebase Storage errors into honest, user-friendly messages for the Spark Free Plan.
+ */
+export function classifyDmStorageError(error: unknown, kind: 'media' | 'audio' | 'document' = 'media'): string {
+  return classifyDmStorageErrorDetail(error, kind).message;
+}
+
+

@@ -12,6 +12,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  Timestamp,
   where,
   writeBatch,
   Unsubscribe,
@@ -33,7 +34,10 @@ import {
 } from '../types/messages';
 import {
   canUserSendMessageRequest,
+  classifyDmStorageError,
+  classifyDmStorageErrorDetail,
   defaultDmRateLimiter,
+  DmStorageUploadError,
   formatMessagePreview,
   getDirectConversationId,
   getDmBlockDocId,
@@ -47,19 +51,28 @@ import { handleFirestoreError, OperationType } from './firebaseDatabaseService';
 
 export {
   canUserSendMessageRequest,
+  classifyDmStorageError,
+  classifyDmStorageErrorDetail,
+  DmStorageUploadError,
   computeTotalUnreadDmCount,
   createDefaultPresence,
   defaultDmRateLimiter,
   deriveMessageDeliveryState,
   DmRateLimiter,
+  formatExpiryCountdown,
   formatFileSize,
   formatMessagePreview,
   formatPresenceLabel,
   formatRelativeMessageTime,
   getDirectConversationId,
   getDmBlockDocId,
+  getDocumentTypeLabel,
+  getMessageExpiresAtMs,
   getParticipantOtherThan,
+  groupMessageReactions,
+  isMessageExpired,
   isOtherUserTyping,
+  isSafeMediaUrl,
   isValidDmId,
   sanitizeDmText,
   validateDmAudioFile,
@@ -432,7 +445,14 @@ export async function uploadDmMedia(params: {
         const pct = snap.totalBytes > 0 ? Math.round((snap.bytesTransferred / snap.totalBytes) * 100) : 0;
         params.onProgress?.(pct);
       },
-      (err) => reject(err),
+      (err) =>
+        reject(
+          new DmStorageUploadError(
+            classifyDmStorageErrorDetail(err, 'media', {
+              isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+            })
+          )
+        ),
       async () => {
         try {
           const downloadUrl = await getDownloadURL(task.snapshot.ref);
@@ -443,7 +463,13 @@ export async function uploadDmMedia(params: {
             contentType: validation.contentType,
           });
         } catch (err) {
-          reject(err);
+          reject(
+            new DmStorageUploadError(
+              classifyDmStorageErrorDetail(err, 'media', {
+                isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+              })
+            )
+          );
         }
       }
     );
@@ -464,6 +490,7 @@ export async function sendDmMessage(params: {
   sharedContent?: DmSharedContent;
   replyTo?: DmReplyPreview;
   forwarded?: boolean;
+  expiresAtMs?: number;
   clientId?: string;
 }): Promise<DmMessage> {
   if (!auth.currentUser?.uid || auth.currentUser.uid !== params.senderId) {
@@ -490,6 +517,14 @@ export async function sendDmMessage(params: {
   const safeClientId = params.clientId?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
   const messageId = safeClientId ? `msg_${safeClientId}` : `msg_${now}_${Math.random().toString(36).slice(2, 8)}`;
 
+  // Deployed firestore.rules enforces `expiresAt is timestamp && > request.time && <= request.time + 8d`.
+  const maxRuleExpiryMs = now + 7.9 * 24 * 60 * 60 * 1000;
+  const shouldAttachServerExpiry =
+    typeof params.expiresAtMs === 'number' &&
+    Number.isFinite(params.expiresAtMs) &&
+    params.expiresAtMs > now + 60_000 &&
+    params.expiresAtMs <= maxRuleExpiryMs;
+
   const baseMessage: DmMessage = {
     id: messageId,
     conversationId: params.conversation.id,
@@ -504,6 +539,7 @@ export async function sendDmMessage(params: {
     ...(params.mediaSize ? { mediaSize: params.mediaSize } : {}),
     ...(params.sharedContent ? { sharedContent: params.sharedContent } : {}),
     ...(params.replyTo ? { replyTo: params.replyTo } : {}),
+    ...(shouldAttachServerExpiry ? { expiresAt: Timestamp.fromMillis(params.expiresAtMs!) } : {}),
     reactions: {},
     deletedFor: [],
     unsent: false,
@@ -803,13 +839,26 @@ export async function uploadDmAudioNote(params: {
         const pct = snap.totalBytes > 0 ? Math.round((snap.bytesTransferred / snap.totalBytes) * 100) : 0;
         params.onProgress?.(pct);
       },
-      (err) => reject(err),
+      (err) =>
+        reject(
+          new DmStorageUploadError(
+            classifyDmStorageErrorDetail(err, 'audio', {
+              isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+            })
+          )
+        ),
       async () => {
         try {
           const downloadUrl = await getDownloadURL(task.snapshot.ref);
           resolve({ downloadUrl, storagePath, contentType: validation.contentType });
         } catch (err) {
-          reject(err);
+          reject(
+            new DmStorageUploadError(
+              classifyDmStorageErrorDetail(err, 'audio', {
+                isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+              })
+            )
+          );
         }
       }
     );
@@ -844,13 +893,26 @@ export async function uploadDmDocument(params: {
         const pct = snap.totalBytes > 0 ? Math.round((snap.bytesTransferred / snap.totalBytes) * 100) : 0;
         params.onProgress?.(pct);
       },
-      (err) => reject(err),
+      (err) =>
+        reject(
+          new DmStorageUploadError(
+            classifyDmStorageErrorDetail(err, 'document', {
+              isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+            })
+          )
+        ),
       async () => {
         try {
           const downloadUrl = await getDownloadURL(task.snapshot.ref);
           resolve({ downloadUrl, storagePath, contentType: validation.contentType });
         } catch (err) {
-          reject(err);
+          reject(
+            new DmStorageUploadError(
+              classifyDmStorageErrorDetail(err, 'document', {
+                isOnline: typeof navigator === 'undefined' ? undefined : navigator.onLine,
+              })
+            )
+          );
         }
       }
     );

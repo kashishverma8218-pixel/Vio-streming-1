@@ -57,7 +57,7 @@ export interface DmMessage {
   forwarded?: boolean;
   pinnedAt?: number;
   pinnedBy?: string;
-  expiresAt?: number;
+  expiresAt?: number | { toMillis: () => number; seconds?: number };
   clientId?: string;
   createdAt: number;
   updatedAt: number;
@@ -152,7 +152,7 @@ export const DM_ALLOWED_DOCUMENT_TYPES = [
 ] as const;
 export const DM_TYPING_ACTIVE_WINDOW_MS = 6000;
 export const DM_ONLINE_WINDOW_MS = 2 * 60 * 1000;
-export const DM_QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'] as const;
+export const DM_QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '👍', '🔥'] as const;
 export const DM_EMOJI_PICKER_LIST = [
   '😀', '😂', '😍', '🥰', '😎', '🤩', '😊', '🙏',
   '🔥', '❤️', '💜', '💙', '💯', '👏', '🎉', '✨',

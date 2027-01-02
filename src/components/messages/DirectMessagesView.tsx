@@ -37,12 +37,10 @@ import {
   ChevronUp,
   ChevronDown,
   Info,
-  Square,
   Clock,
   SlidersHorizontal,
   FileText,
   Forward,
-  Pause,
   Pencil,
   Pin,
   PinOff,
@@ -63,7 +61,10 @@ import { CallMode, CallSessionDocument } from '../../types/calls';
 import { subscribeConversationCallHistory } from '../../services/callService';
 import { SmartZoomImage } from '../SmartZoomImage';
 import { DmChatInfoDrawer } from './DmChatInfoDrawer';
-import { DmPrivacyModal } from './DmPrivacyModal';
+import { DmPrivacyModal, DmPrivacyUserSummary } from './DmPrivacyModal';
+import { DmSwipeableMessage } from './DmSwipeableMessage';
+import { DmVoiceMessagePlayer } from './DmVoiceMessagePlayer';
+import { DmVoiceRecorder } from './DmVoiceRecorder';
 import {
   DM_LOCAL_NOTE_MAX_LENGTH,
   DM_NOTE_QUICK_CHIPS,
@@ -77,24 +78,27 @@ import {
   formatCallCardMeta,
   formatDateSeparator,
   formatExactTimestamp,
-  formatRecordingSeconds,
+  getDisappearingDurationMs,
   getDmChatTheme,
+  getReadableTextColor,
   getShortDisplayName,
   isSingleEmojiMessage,
   loadAllChatThemeIds,
   loadAllDmDrafts,
   loadChatThemeId,
+  loadCustomChatThemeColor,
   loadDisappearingSetting,
   loadLocalDmNote,
-  loadPinnedMessageId,
+  loadPinnedMessageIds,
   loadRestrictedUserIds,
   matchesDmInboxFilter,
   mergeStringRecord,
   saveChatThemeId,
+  saveCustomChatThemeColor,
   saveDisappearingSetting,
   saveDmDraft,
   saveLocalDmNote,
-  savePinnedMessageId,
+  savePinnedMessageIds,
   saveRestrictedUserIds,
   shouldShowDateSeparator,
 } from './dmUiHelpers';
@@ -113,6 +117,7 @@ import {
 import {
   acceptMessageRequest,
   blockUserDm,
+  classifyDmStorageErrorDetail,
   createDefaultPresence,
   declineMessageRequest,
   deleteConversationForMe,
@@ -120,12 +125,18 @@ import {
   deriveMessageDeliveryState,
   editDmMessage,
   fetchMessageableUsers,
+  formatExpiryCountdown,
   formatFileSize,
   formatPresenceLabel,
   formatRelativeMessageTime,
+  getDocumentTypeLabel,
+  getMessageExpiresAtMs,
   getOrCreateConversation,
   getParticipantOtherThan,
+  groupMessageReactions,
+  isMessageExpired,
   isOtherUserTyping,
+  isSafeMediaUrl,
   markConversationDelivered,
   markConversationRead,
   reportDmTarget,
@@ -143,6 +154,7 @@ import {
   togglePinDmMessage,
   unblockUserDm,
   unsendDmMessage,
+  uploadDmAudioNote,
   uploadDmDocument,
   uploadDmMedia,
   validateDmDocumentFile,
@@ -173,6 +185,8 @@ interface DirectMessagesViewProps {
     mode: CallMode;
   }) => void;
   embedded?: boolean;
+  onThreadOpenChange?: (open: boolean) => void;
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
 
 type InboxTab = 'all' | 'primary' | 'requests';
@@ -199,6 +213,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   onPlayReel,
   onStartCall,
   embedded = false,
+  onThreadOpenChange,
+  onRegisterBackHandler,
 }) => {
   const [inboxTab, setInboxTab] = useState<InboxTab>('primary');
   const [inboxFilter, setInboxFilter] = useState<DmInboxFilter>('all');
@@ -221,18 +237,39 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [forwardingMsg, setForwardingMsg] = useState<DmMessage | null>(null);
   const [forwardSearch, setForwardSearch] = useState('');
   const [forwardingToConvId, setForwardingToConvId] = useState<string | null>(null);
-  const [pinnedMsgId, setPinnedMsgId] = useState<string | null>(null);
+  const [pinnedMsgIds, setPinnedMsgIds] = useState<string[]>([]);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [emojiTab, setEmojiTab] = useState<'emoji' | 'stickers'>('emoji');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showSharePicker, setShowSharePicker] = useState(false);
   const [sharePickerTab, setSharePickerTab] = useState<'videos' | 'reels'>('videos');
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [pendingMedia, setPendingMedia] = useState<{
+    file: File;
+    previewUrl: string;
+    kind: 'image' | 'video';
+  } | null>(null);
+  const pendingMediaRef = useRef<{
+    file: File;
+    previewUrl: string;
+    kind: 'image' | 'video';
+  } | null>(null);
+  pendingMediaRef.current = pendingMedia;
   const [failedUpload, setFailedUpload] = useState<{
     file: File;
     kind: 'media' | 'document';
     error: string;
+    retryable: boolean;
+    clientId: string;
+    previewUrl?: string;
+    mediaKind?: 'image' | 'video';
+    caption?: string;
   } | null>(null);
+  const failedUploadRef = useRef<{
+    previewUrl?: string;
+  } | null>(null);
+  failedUploadRef.current = failedUpload;
+  const uploadInFlightRef = useRef(false);
   const [brokenImageIds, setBrokenImageIds] = useState<Set<string>>(() => new Set());
   const [activeActionMsgId, setActiveActionMsgId] = useState<string | null>(null);
   const [chatInfoOpen, setChatInfoOpen] = useState(false);
@@ -240,6 +277,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
   // Per-chat local visual customization & cross-device safety state
   const [chatThemeId, setChatThemeId] = useState<DmChatThemeId>('vio_classic');
+  const [customThemeColor, setCustomThemeColor] = useState<string>('#155EEF');
   const [disappearingMode, setDisappearingMode] = useState<DisappearingMode>('off');
   const [restrictedUserIds, setRestrictedUserIds] = useState<Set<string>>(() => new Set());
   const [safetyConfirm, setSafetyConfirm] = useState<{
@@ -257,21 +295,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [inChatSearchQuery, setInChatSearchQuery] = useState('');
   const [inChatSearchIdx, setInChatSearchIdx] = useState(0);
 
-  // Double-tap heart burst animation
+  // Double-tap heart burst animation & jump highlight
   const [heartBurstMsgId, setHeartBurstMsgId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
-  // Voice recording preview (MediaRecorder — Storage allows audio <= 10 MB; Firestore rule pending)
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [recordedVoiceUrl, setRecordedVoiceUrl] = useState<string | null>(null);
-  const [recordedVoiceDuration, setRecordedVoiceDuration] = useState(0);
-  const [isVoicePlaying, setIsVoicePlaying] = useState(false);
-  const [voicePlaybackRate, setVoicePlaybackRate] = useState<1 | 1.5 | 2>(1);
-  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordingChunksRef = useRef<Blob[]>([]);
-  const recordingStreamRef = useRef<MediaStream | null>(null);
-  const recordingTimerRef = useRef<number | null>(null);
+  // Inline voice recorder open toggle (managed by DmVoiceRecorder component)
+  const [voiceRecorderOpen, setVoiceRecorderOpen] = useState(false);
 
   // VisualViewport height for Android soft keyboard adaptation
   const [viewportMetrics, setViewportMetrics] = useState<{
@@ -306,9 +335,25 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const draftSyncTimerRef = useRef<number | null>(null);
+  const pendingDraftSyncRef = useRef<{ uid: string; drafts: Record<string, string> } | null>(null);
+  const lastSyncedDraftsSigRef = useRef<string>('');
   const selectedConvIdRef = useRef<string | null>(selectedConvId);
   selectedConvIdRef.current = selectedConvId;
   const lastTypingSentRef = useRef<number>(0);
+
+  const flushPendingDraftSync = useCallback(() => {
+    if (draftSyncTimerRef.current) {
+      window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    const pending = pendingDraftSyncRef.current;
+    if (!pending) return;
+    pendingDraftSyncRef.current = null;
+    const sig = `${pending.uid}:${JSON.stringify(pending.drafts)}`;
+    if (sig === lastSyncedDraftsSigRef.current) return;
+    lastSyncedDraftsSigRef.current = sig;
+    void syncPrivateDmPreferences(pending.uid, { drafts: pending.drafts });
+  }, []);
   const lastTapRef = useRef<{ msgId: string; ts: number }>({ msgId: '', ts: 0 });
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
@@ -393,22 +438,43 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     };
   }, [currentUser?.uid]);
 
+  // Notify parent when an active chat thread opens/closes on mobile (so bottom nav won't cover composer)
+  useEffect(() => {
+    onThreadOpenChange?.(Boolean(selectedConvId));
+  }, [selectedConvId, onThreadOpenChange]);
+
+  useEffect(() => {
+    return () => {
+      onThreadOpenChange?.(false);
+    };
+  }, [onThreadOpenChange]);
+
   // Load per-conversation theme, disappearing preference, pinned message, and auto-saved draft
   useEffect(() => {
+    if (pendingMediaRef.current) {
+      URL.revokeObjectURL(pendingMediaRef.current.previewUrl);
+      setPendingMedia(null);
+    }
+    if (failedUploadRef.current?.previewUrl) {
+      URL.revokeObjectURL(failedUploadRef.current.previewUrl);
+    }
     if (!selectedConvId) {
       setDraft('');
       setEditingMsg(null);
-      setPinnedMsgId(null);
+      setPinnedMsgIds([]);
       setFailedUpload(null);
+      setVoiceRecorderOpen(false);
       return;
     }
     setChatThemeId(loadChatThemeId(selectedConvId));
+    setCustomThemeColor(loadCustomChatThemeColor(selectedConvId));
     setDisappearingMode(loadDisappearingSetting(selectedConvId));
-    setPinnedMsgId(loadPinnedMessageId(selectedConvId));
+    setPinnedMsgIds(loadPinnedMessageIds(selectedConvId));
     const saved = currentUser?.uid ? loadAllDmDrafts(currentUser.uid)[selectedConvId] || '' : '';
     setDraft(saved);
     setEditingMsg(null);
     setFailedUpload(null);
+    setVoiceRecorderOpen(false);
     window.requestAnimationFrame(() => {
       if (composerRef.current) {
         composerRef.current.style.height = 'auto';
@@ -424,7 +490,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     setShowAttachMenu(false);
     setShowEmojiPicker(false);
     setActiveActionMsgId(null);
-  }, [selectedConvId, currentUser?.uid]);
+    return () => {
+      flushPendingDraftSync();
+    };
+  }, [selectedConvId, currentUser?.uid, flushPendingDraftSync]);
 
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setToast({ text, tone });
@@ -481,7 +550,17 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       otherPresence?.showTypingIndicators !== false &&
       isOtherUserTyping(selectedConv, currentUser.uid)
   );
-  const activeTheme = useMemo(() => getDmChatTheme(chatThemeId), [chatThemeId]);
+  const activeTheme = useMemo(
+    () => getDmChatTheme(chatThemeId, customThemeColor),
+    [chatThemeId, customThemeColor]
+  );
+  const outgoingBubbleInlineStyle: React.CSSProperties | undefined = useMemo(() => {
+    if (activeTheme.id !== 'custom') return undefined;
+    return {
+      backgroundColor: activeTheme.accentHex,
+      color: getReadableTextColor(activeTheme.accentHex),
+    };
+  }, [activeTheme.id, activeTheme.accentHex]);
 
   // Subscribe to active conversation messages with instant offline cache + outbox hydration
   useEffect(() => {
@@ -637,15 +716,114 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     return unsub;
   }, [selectedConvId, currentUser?.uid]);
 
-  // Mark conversation delivered & read when opened
+  // Mark conversation delivered & read when opened (skip redundant Firestore writes when already delivered)
   useEffect(() => {
     if (!selectedConv || !currentUser?.uid) return;
     const shareReceipt = myPresence?.showReadReceipts !== false;
-    void markConversationDelivered(selectedConv.id, currentUser.uid);
+    const hasIncomingMessage =
+      Boolean(selectedConv.lastMessageSenderId) &&
+      selectedConv.lastMessageSenderId !== currentUser.uid;
+    const alreadyDelivered =
+      (selectedConv.lastDeliveredAt?.[currentUser.uid] || 0) >=
+      (selectedConv.lastMessageAt || 0);
+    if (hasIncomingMessage && !alreadyDelivered) {
+      void markConversationDelivered(selectedConv.id, currentUser.uid);
+    }
     if ((selectedConv.unreadCounts?.[currentUser.uid] || 0) > 0) {
       void markConversationRead(selectedConv.id, currentUser.uid, shareReceipt);
     }
-  }, [selectedConv?.id, selectedConv?.lastMessageId, currentUser?.uid, myPresence?.showReadReceipts]);
+  }, [
+    selectedConv?.id,
+    selectedConv?.lastMessageId,
+    selectedConv?.lastMessageSenderId,
+    selectedConv?.lastMessageAt,
+    currentUser?.uid,
+    myPresence?.showReadReceipts,
+  ]);
+
+  // Register Android back button handler to close DM layers in proper order
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    onRegisterBackHandler(() => {
+      if (lightboxMedia) {
+        setLightboxMedia(null);
+        return true;
+      }
+      if (safetyConfirm) {
+        setSafetyConfirm(null);
+        return true;
+      }
+      if (unsendConfirmMsg) {
+        setUnsendConfirmMsg(null);
+        return true;
+      }
+      if (reportTarget) {
+        setReportTarget(null);
+        return true;
+      }
+      if (forwardingMsg) {
+        setForwardingMsg(null);
+        return true;
+      }
+      if (noteModalOpen) {
+        setNoteModalOpen(false);
+        return true;
+      }
+      if (newChatOpen) {
+        setNewChatOpen(false);
+        return true;
+      }
+      if (filterSheetOpen) {
+        setFilterSheetOpen(false);
+        return true;
+      }
+      if (showSharePicker) {
+        setShowSharePicker(false);
+        return true;
+      }
+      if (privacyModalOpen) {
+        setPrivacyModalOpen(false);
+        return true;
+      }
+      if (chatInfoOpen) {
+        setChatInfoOpen(false);
+        return true;
+      }
+      if (voiceRecorderOpen) {
+        setVoiceRecorderOpen(false);
+        return true;
+      }
+      if (inChatSearchOpen) {
+        setInChatSearchOpen(false);
+        setInChatSearchQuery('');
+        return true;
+      }
+      if (selectedConvId) {
+        setSelectedConvId(null);
+        return true;
+      }
+      return false;
+    });
+    return () => {
+      onRegisterBackHandler(null);
+    };
+  }, [
+    onRegisterBackHandler,
+    lightboxMedia,
+    safetyConfirm,
+    unsendConfirmMsg,
+    reportTarget,
+    forwardingMsg,
+    noteModalOpen,
+    newChatOpen,
+    filterSheetOpen,
+    showSharePicker,
+    privacyModalOpen,
+    chatInfoOpen,
+    voiceRecorderOpen,
+    inChatSearchOpen,
+    selectedConvId,
+  ]);
 
   // Subscribe to peer presence
   useEffect(() => {
@@ -662,16 +840,40 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, optimisticMessages.length, callHistory.length, selectedConvId, inChatSearchOpen, inChatSearchQuery]);
 
-  // Cleanup any recorded audio object URL & microphone stream on unmount
+  // Cleanup pending long-press timer on unmount
   useEffect(() => {
     return () => {
-      if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
-      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
-      recordingStreamRef.current?.getTracks().forEach((t) => t.stop());
-      if (recordedVoiceUrl) URL.revokeObjectURL(recordedVoiceUrl);
     };
-  }, [recordedVoiceUrl]);
+  }, []);
+
+  // Flush pending DM draft cloud sync safely when leaving tab/app or unmounting
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushPendingDraftSync();
+    };
+    const onPageExit = () => flushPendingDraftSync();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageExit);
+    window.addEventListener('beforeunload', onPageExit);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageExit);
+      window.removeEventListener('beforeunload', onPageExit);
+      flushPendingDraftSync();
+    };
+  }, [flushPendingDraftSync]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingMediaRef.current) {
+        URL.revokeObjectURL(pendingMediaRef.current.previewUrl);
+      }
+      if (failedUploadRef.current?.previewUrl) {
+        URL.revokeObjectURL(failedUploadRef.current.previewUrl);
+      }
+    };
+  }, []);
 
   // Load directory for New Message modal
   useEffect(() => {
@@ -784,8 +986,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
   const combinedMessages = useMemo(() => {
     if (!currentUser) return [];
-    const visibleRemote = messages.filter((m) => !m.deletedFor?.includes(currentUser.uid));
-    return [...visibleRemote, ...optimisticMessages];
+    const now = Date.now();
+    const visibleRemote = messages.filter(
+      (m) => !m.deletedFor?.includes(currentUser.uid) && !isMessageExpired(m, now)
+    );
+    const visibleLocal = optimisticMessages.filter((m) => !isMessageExpired(m, now));
+    return [...visibleRemote, ...visibleLocal];
   }, [messages, optimisticMessages, currentUser]);
 
   const timelineItems = useMemo(
@@ -797,34 +1003,73 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const q = inChatSearchQuery.trim().toLowerCase();
     if (!q) return [] as string[];
     return combinedMessages
-      .filter((m) => !m.unsent && (m.text?.toLowerCase().includes(q) || m.sharedContent?.title?.toLowerCase().includes(q)))
+      .filter(
+        (m) =>
+          !m.unsent &&
+          (m.text?.toLowerCase().includes(q) ||
+            m.sharedContent?.title?.toLowerCase().includes(q) ||
+            m.mediaName?.toLowerCase().includes(q))
+      )
       .map((m) => m.id);
   }, [combinedMessages, inChatSearchQuery]);
+
+  const searchMatchMessages = useMemo(() => {
+    if (searchMatches.length === 0) return [] as DmMessage[];
+    const idSet = new Set(searchMatches);
+    return combinedMessages.filter((m) => idSet.has(m.id)).slice(-30).reverse();
+  }, [combinedMessages, searchMatches]);
+
+  const scrollToMessageById = useCallback((messageId: string) => {
+    const node = msgRefsMap.current.get(messageId);
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(messageId);
+    window.setTimeout(() => {
+      setHighlightedMsgId((prev) => (prev === messageId ? null : prev));
+    }, 1600);
+  }, []);
 
   const jumpToMatch = useCallback(
     (index: number) => {
       if (searchMatches.length === 0) return;
       const wrapped = ((index % searchMatches.length) + searchMatches.length) % searchMatches.length;
       setInChatSearchIdx(wrapped);
-      const targetId = searchMatches[wrapped];
-      const node = msgRefsMap.current.get(targetId);
-      node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollToMessageById(searchMatches[wrapped]);
     },
-    [searchMatches]
+    [searchMatches, scrollToMessageById]
   );
 
-  const pinnedMessage = useMemo(() => {
-    const remotePinned = combinedMessages.find((m) => !m.unsent && m.pinnedAt);
-    if (remotePinned) return remotePinned;
-    if (!pinnedMsgId) return null;
-    return combinedMessages.find((m) => m.id === pinnedMsgId && !m.unsent) || null;
-  }, [combinedMessages, pinnedMsgId]);
+  const pinnedMessages = useMemo(() => {
+    const remotePinned = combinedMessages.filter((m) => !m.unsent && m.pinnedAt);
+    const localIds = new Set(pinnedMsgIds);
+    const seen = new Set<string>();
+    const merged: DmMessage[] = [];
+    for (const m of [...remotePinned].sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0))) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        merged.push(m);
+      }
+    }
+    for (const m of combinedMessages) {
+      if (!m.unsent && localIds.has(m.id) && !seen.has(m.id)) {
+        seen.add(m.id);
+        merged.push(m);
+      }
+    }
+    return merged;
+  }, [combinedMessages, pinnedMsgIds]);
+
+  const pinnedMessage = pinnedMessages[0] || null;
 
   const handleSelectTheme = useCallback(
-    (nextTheme: DmChatThemeId) => {
+    (nextTheme: DmChatThemeId, customHex?: string) => {
       if (!selectedConvId) return;
       setChatThemeId(nextTheme);
       saveChatThemeId(selectedConvId, nextTheme);
+      if (nextTheme === 'custom' && customHex) {
+        setCustomThemeColor(customHex.toUpperCase());
+        saveCustomChatThemeColor(selectedConvId, customHex);
+      }
       if (currentUser?.uid) {
         const themeMap = loadAllChatThemeIds(conversations.map((c) => c.id));
         themeMap[selectedConvId] = nextTheme;
@@ -845,10 +1090,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const handleTogglePin = useCallback(
     async (msg: DmMessage) => {
       if (!selectedConvId || !currentUser?.uid || msg.unsent) return;
-      const isCurrentlyPinned = pinnedMessage?.id === msg.id;
-      const nextId = isCurrentlyPinned ? null : msg.id;
-      setPinnedMsgId(nextId);
-      savePinnedMessageId(selectedConvId, nextId);
+      const isCurrentlyPinned = pinnedMessages.some((pm) => pm.id === msg.id);
+      const nextIds = isCurrentlyPinned
+        ? pinnedMsgIds.filter((id) => id !== msg.id)
+        : [msg.id, ...pinnedMsgIds.filter((id) => id !== msg.id)];
+      setPinnedMsgIds(nextIds);
+      savePinnedMessageIds(selectedConvId, nextIds);
       setActiveActionMsgId(null);
       const status = await togglePinDmMessage(selectedConvId, msg.id, currentUser.uid, !isCurrentlyPinned);
       if (isCurrentlyPinned) {
@@ -861,7 +1108,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         );
       }
     },
-    [selectedConvId, currentUser?.uid, pinnedMessage?.id, showToast]
+    [selectedConvId, currentUser?.uid, pinnedMessages, pinnedMsgIds, showToast]
   );
 
   const handleForwardToConversation = useCallback(
@@ -902,8 +1149,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       saveDisappearingSetting(selectedConvId, nextMode);
       showToast(
         nextMode === 'off'
-          ? 'Disappearing message preview turned off.'
-          : `Local preview set to ${nextMode} (server auto-expiry not enabled yet).`
+          ? 'Disappearing messages turned off.'
+          : nextMode === '30d'
+          ? '30-day disappearing set (local preview — current rules cap server expiry at 8 days).'
+          : `Disappearing messages set to ${nextMode}. New messages include an expiry timestamp.`
       );
     },
     [selectedConvId, showToast]
@@ -1006,89 +1255,67 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     }
   }, []);
 
-  const stopRecordingStream = useCallback(() => {
-    if (recordingTimerRef.current) {
-      window.clearInterval(recordingTimerRef.current);
-      recordingTimerRef.current = null;
-    }
-    recordingStreamRef.current?.getTracks().forEach((t) => t.stop());
-    recordingStreamRef.current = null;
-  }, []);
-
-  const handleStartVoiceRecording = useCallback(async () => {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      showToast('Voice recording is not supported on this device or browser.', 'error');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recordingStreamRef.current = stream;
-      recordingChunksRef.current = [];
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : MediaRecorder.isTypeSupported('audio/mp4')
-        ? 'audio/mp4'
-        : '';
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (evt) => {
-        if (evt.data.size > 0) recordingChunksRef.current.push(evt.data);
-      };
-      recorder.onstop = () => {
-        const blob = new Blob(recordingChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size > 0) {
-          const url = URL.createObjectURL(blob);
-          setRecordedVoiceUrl((prev) => {
-            if (prev) URL.revokeObjectURL(prev);
-            return url;
-          });
-        }
-        stopRecordingStream();
-      };
-
-      recorder.start();
-      setIsRecording(true);
-      setRecordingSeconds(0);
-      setRecordedVoiceDuration(0);
-      recordingTimerRef.current = window.setInterval(() => {
-        setRecordingSeconds((s) => {
-          const next = s + 1;
-          setRecordedVoiceDuration(next);
-          if (next >= 120) {
-            recorder.stop();
-            setIsRecording(false);
-          }
-          return next;
+  const handleSendVoiceBlob = useCallback(
+    async (
+      blob: Blob,
+      durationSec: number,
+      mimeType: string,
+      clientId?: string
+    ): Promise<{ ok: boolean; error?: string; retryable?: boolean }> => {
+      if (!selectedConv || !currentUser?.uid) {
+        return {
+          ok: false,
+          error: 'Open a conversation before sending a voice message.',
+          retryable: false,
+        };
+      }
+      const onlineNow = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      if (!onlineNow) {
+        return {
+          ok: false,
+          error: 'Voice messages need an internet connection to upload. Your preview is still ready to play.',
+          retryable: true,
+        };
+      }
+      try {
+        const cleanMime = (mimeType || blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+        const ext = cleanMime.includes('mp4')
+          ? 'm4a'
+          : cleanMime.includes('ogg')
+          ? 'ogg'
+          : cleanMime.includes('mpeg')
+          ? 'mp3'
+          : cleanMime.includes('wav')
+          ? 'wav'
+          : 'webm';
+        const fileName = `voice_${Math.round(durationSec)}s.${ext}`;
+        const audioFile = new File([blob], fileName, { type: cleanMime });
+        const uploaded = await uploadDmAudioNote({
+          conversationId: selectedConv.id,
+          file: audioFile,
         });
-      }, 1000);
-    } catch {
-      stopRecordingStream();
-      showToast('Microphone permission denied. Allow mic access to record a voice note.', 'error');
-    }
-  }, [showToast, stopRecordingStream]);
-
-  const handleStopVoiceRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    setIsRecording(false);
-  }, []);
-
-  const handleDiscardVoiceRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.onstop = null;
-      mediaRecorderRef.current.stop();
-    }
-    stopRecordingStream();
-    setIsRecording(false);
-    setRecordingSeconds(0);
-    setRecordedVoiceDuration(0);
-    setRecordedVoiceUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-  }, [stopRecordingStream]);
+        await executeSend({
+          type: 'audio',
+          text: '',
+          mediaUrl: uploaded.downloadUrl,
+          mediaStoragePath: uploaded.storagePath,
+          mediaMimeType: uploaded.contentType,
+          mediaName: fileName,
+          mediaSize: audioFile.size,
+          audioDurationSec: Math.max(1, Math.round(durationSec)),
+          retryClientId: clientId,
+        });
+        showToast('Voice message sent.');
+        return { ok: true };
+      } catch (err) {
+        const detail = classifyDmStorageErrorDetail(err, 'audio', { isOnline: onlineNow });
+        showToast(detail.message, 'error');
+        return { ok: false, error: detail.message, retryable: detail.retryable };
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedConv, currentUser?.uid, isOnline, showToast]
+  );
 
   const handleDraftChange = (value: string) => {
     const capped = value.slice(0, DM_MAX_TEXT_LENGTH);
@@ -1096,10 +1323,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     if (!editingMsg && currentUser?.uid && selectedConvId) {
       const nextDrafts = saveDmDraft(currentUser.uid, selectedConvId, capped);
       setDraftsByConv(nextDrafts);
+      pendingDraftSyncRef.current = { uid: currentUser.uid, drafts: nextDrafts };
       if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
       draftSyncTimerRef.current = window.setTimeout(() => {
-        void syncPrivateDmPreferences(currentUser.uid, { drafts: nextDrafts });
-      }, 1400);
+        flushPendingDraftSync();
+      }, 6000);
     }
     if (composerRef.current) {
       composerRef.current.style.height = 'auto';
@@ -1149,6 +1377,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     mediaMimeType?: string;
     mediaName?: string;
     mediaSize?: number;
+    audioDurationSec?: number;
     sharedContent?: DmSharedContent;
     retryClientId?: string;
   }) => {
@@ -1166,6 +1395,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const currentReply = replyTarget;
     setReplyTarget(null);
 
+    const disappearDurationMs = getDisappearingDurationMs(disappearingMode);
+    const expiresAtMs =
+      (disappearingMode === '24h' || disappearingMode === '7d') && disappearDurationMs
+        ? createdAt + disappearDurationMs
+        : undefined;
+
     const queuePayload: QueuedDmMessage = {
       clientId,
       conversationId: selectedConv.id,
@@ -1178,6 +1413,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       mediaMimeType: params.mediaMimeType,
       mediaName: params.mediaName,
       mediaSize: params.mediaSize,
+      audioDurationSec: params.audioDurationSec,
       sharedContent: params.sharedContent,
       replyTo: currentReply || undefined,
       createdAt,
@@ -1195,12 +1431,15 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       mediaUrl: params.mediaUrl,
       mediaMimeType: params.mediaMimeType,
       mediaName: params.mediaName,
+      mediaSize: params.mediaSize,
+      audioDurationSec: params.audioDurationSec,
       sharedContent: params.sharedContent,
       replyTo: currentReply || undefined,
       reactions: {},
       deletedFor: [],
       unsent: false,
       clientId,
+      expiresAt: expiresAtMs,
       createdAt,
       updatedAt: createdAt,
       localStatus: offlineNow ? 'queued' : 'sending',
@@ -1228,8 +1467,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         mediaMimeType: params.mediaMimeType,
         mediaName: params.mediaName,
         mediaSize: params.mediaSize,
+        audioDurationSec: params.audioDurationSec,
         sharedContent: params.sharedContent,
         replyTo: currentReply || undefined,
+        expiresAtMs,
         clientId,
       });
       removeDmOutboxItem(uid, clientId);
@@ -1286,9 +1527,18 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     }
     setDraft('');
     if (currentUser?.uid && selectedConvId) {
+      if (draftSyncTimerRef.current) {
+        window.clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      pendingDraftSyncRef.current = null;
       const nextDrafts = clearDmDraft(currentUser.uid, selectedConvId);
       setDraftsByConv(nextDrafts);
-      void syncPrivateDmPreferences(currentUser.uid, { drafts: nextDrafts });
+      const sig = `${currentUser.uid}:${JSON.stringify(nextDrafts)}`;
+      if (sig !== lastSyncedDraftsSigRef.current) {
+        lastSyncedDraftsSigRef.current = sig;
+        void syncPrivateDmPreferences(currentUser.uid, { drafts: nextDrafts });
+      }
     }
     if (composerRef.current) composerRef.current.style.height = 'auto';
     setShowEmojiPicker(false);
@@ -1296,20 +1546,57 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     await executeSend({ type: 'text', text: clean });
   };
 
-  const performMediaUpload = async (file: File) => {
-    if (!selectedConv || !currentUser?.uid) return;
+  const handleDismissFailedUpload = useCallback(() => {
+    setFailedUpload((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  }, []);
+
+  const performMediaUpload = async (
+    file: File,
+    opts?: {
+      previewUrl?: string;
+      mediaKind?: 'image' | 'video';
+      caption?: string;
+      clientId?: string;
+    }
+  ) => {
+    if (!selectedConv || !currentUser?.uid || uploadInFlightRef.current) return;
     const validation = validateDmMediaFile(file);
     if (!validation.ok) {
+      if (opts?.previewUrl) URL.revokeObjectURL(opts.previewUrl);
       showToast(validation.error, 'error');
       return;
     }
+    const clientId = opts?.clientId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const caption = opts?.caption ?? draft.trim();
+    const previewUrl = opts?.previewUrl;
+    const mediaKind = opts?.mediaKind ?? validation.kind;
+
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-      const msg = 'Photos & videos need internet to upload.';
-      setFailedUpload({ file, kind: 'media', error: msg });
-      showToast(`${msg} Text messages queue automatically offline.`, 'error');
+      const msg = 'Photos & videos need internet to upload. Your local preview is preserved below.';
+      setFailedUpload({
+        file,
+        kind: 'media',
+        error: msg,
+        retryable: true,
+        clientId,
+        previewUrl,
+        mediaKind,
+        caption,
+      });
+      showToast('Photos & videos need internet. Text messages queue automatically offline.', 'error');
       return;
     }
-    setFailedUpload(null);
+
+    uploadInFlightRef.current = true;
+    setFailedUpload((prev) => {
+      if (prev?.previewUrl && prev.previewUrl !== previewUrl) {
+        URL.revokeObjectURL(prev.previewUrl);
+      }
+      return null;
+    });
     setUploadProgress(0);
     try {
       const uploaded = await uploadDmMedia({
@@ -1319,38 +1606,69 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       });
       await executeSend({
         type: uploaded.kind,
-        text: draft.trim(),
+        text: caption,
         mediaUrl: uploaded.downloadUrl,
         mediaStoragePath: uploaded.storagePath,
         mediaMimeType: uploaded.contentType,
         mediaName: file.name,
         mediaSize: file.size,
+        retryClientId: clientId,
       });
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
       setDraft('');
       setDraftsByConv(clearDmDraft(currentUser.uid, selectedConv.id));
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Could not upload attachment.';
-      setFailedUpload({ file, kind: 'media', error: errMsg });
-      showToast(errMsg, 'error');
+      const onlineNow = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      const detail = classifyDmStorageErrorDetail(err, 'media', { isOnline: onlineNow });
+      setFailedUpload({
+        file,
+        kind: 'media',
+        error: detail.message,
+        retryable: detail.retryable,
+        clientId,
+        previewUrl,
+        mediaKind,
+        caption,
+      });
+      showToast(detail.message, 'error');
     } finally {
+      uploadInFlightRef.current = false;
       setUploadProgress(null);
     }
   };
 
-  const performDocumentUpload = async (file: File) => {
-    if (!selectedConv || !currentUser?.uid) return;
+  const performDocumentUpload = async (
+    file: File,
+    opts?: { caption?: string; clientId?: string }
+  ) => {
+    if (!selectedConv || !currentUser?.uid || uploadInFlightRef.current) return;
     const validation = validateDmDocumentFile(file);
     if (!validation.ok) {
       showToast(validation.error, 'error');
       return;
     }
+    const clientId = opts?.clientId || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const caption = opts?.caption ?? draft.trim();
+
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       const msg = 'Documents need internet to upload.';
-      setFailedUpload({ file, kind: 'document', error: msg });
+      setFailedUpload({
+        file,
+        kind: 'document',
+        error: msg,
+        retryable: true,
+        clientId,
+        caption,
+      });
       showToast(msg, 'error');
       return;
     }
-    setFailedUpload(null);
+
+    uploadInFlightRef.current = true;
+    setFailedUpload((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
     setUploadProgress(0);
     try {
       const uploaded = await uploadDmDocument({
@@ -1360,32 +1678,76 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       });
       await executeSend({
         type: 'document',
-        text: draft.trim(),
+        text: caption,
         mediaUrl: uploaded.downloadUrl,
         mediaStoragePath: uploaded.storagePath,
         mediaMimeType: uploaded.contentType,
         mediaName: file.name,
         mediaSize: file.size,
+        retryClientId: clientId,
       });
       setDraft('');
       setDraftsByConv(clearDmDraft(currentUser.uid, selectedConv.id));
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Could not upload document.';
-      const errMsg = raw.toLowerCase().includes('unauthorized') || raw.toLowerCase().includes('permission')
-        ? 'Document uploads require enabling the proposed Firebase Storage & Firestore rules.'
-        : raw;
-      setFailedUpload({ file, kind: 'document', error: errMsg });
-      showToast(errMsg, 'error');
+      const onlineNow = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      const detail = classifyDmStorageErrorDetail(err, 'document', { isOnline: onlineNow });
+      setFailedUpload({
+        file,
+        kind: 'document',
+        error: detail.message,
+        retryable: detail.retryable,
+        clientId,
+        caption,
+      });
+      showToast(detail.message, 'error');
     } finally {
+      uploadInFlightRef.current = false;
       setUploadProgress(null);
     }
+  };
+
+  const handleClearPendingMedia = useCallback(() => {
+    setPendingMedia((prev) => {
+      if (prev) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  }, []);
+
+  const handleSendPendingMedia = async () => {
+    const staged = pendingMedia;
+    if (!staged || uploadProgress !== null || uploadInFlightRef.current) return;
+    // Transfer previewUrl ownership to performMediaUpload so local preview stays intact on failure.
+    setPendingMedia(null);
+    const caption = draft.trim();
+    const clientId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (composerRef.current) composerRef.current.style.height = 'auto';
+    await performMediaUpload(staged.file, {
+      previewUrl: staged.previewUrl,
+      mediaKind: staged.kind,
+      caption,
+      clientId,
+    });
   };
 
   const handleMediaSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    await performMediaUpload(file);
+    const validation = validateDmMediaFile(file);
+    if (!validation.ok) {
+      showToast(validation.error, 'error');
+      return;
+    }
+    const kind = validation.kind;
+    const previewUrl = URL.createObjectURL(file);
+    setPendingMedia((prev) => {
+      if (prev) URL.revokeObjectURL(prev.previewUrl);
+      return { file, previewUrl, kind };
+    });
+    setEditingMsg(null);
+    setShowEmojiPicker(false);
+    setShowAttachMenu(false);
+    window.requestAnimationFrame(() => composerRef.current?.focus());
   };
 
   const handleDocumentSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -1419,6 +1781,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       const showOnline = privacyDraft.showOnlineStatus !== false;
       const showLastActive = privacyDraft.showLastActive !== false;
       await saveDmPresenceAndPrivacy(currentUser.uid, {
+        online: showOnline ? document.visibilityState === 'visible' : false,
         showActivityStatus: showOnline || showLastActive,
         showOnlineStatus: showOnline,
         showLastActive,
@@ -1461,6 +1824,43 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     }
   };
 
+  const privacyUserLookup = useMemo(() => {
+    const map = new Map<string, DmPrivacyUserSummary>();
+    if (currentUser) {
+      for (const c of conversations) {
+        const other = getParticipantOtherThan(c, currentUser.uid);
+        if (other && !map.has(other.uid)) {
+          map.set(other.uid, { uid: other.uid, name: other.name, handle: other.handle });
+        }
+      }
+    }
+    return map;
+  }, [conversations, currentUser]);
+
+  const blockedUserSummaries = useMemo(
+    () =>
+      Array.from(blockedUserIds).map(
+        (uid) =>
+          privacyUserLookup.get(uid) || {
+            uid,
+            name: `User ${uid.slice(0, 6)}`,
+          }
+      ),
+    [blockedUserIds, privacyUserLookup]
+  );
+
+  const restrictedUserSummaries = useMemo(
+    () =>
+      Array.from(restrictedUserIds).map(
+        (uid) =>
+          privacyUserLookup.get(uid) || {
+            uid,
+            name: `User ${uid.slice(0, 6)}`,
+          }
+      ),
+    [restrictedUserIds, privacyUserLookup]
+  );
+
   // Signed-out gate
   if (!currentUser) {
     return (
@@ -1502,8 +1902,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     : formatPresenceLabel(otherPresence);
 
   const containerStyle: React.CSSProperties | undefined =
-    !embedded && viewportMetrics.keyboardOpen && viewportMetrics.height
-      ? { height: `${Math.max(260, viewportMetrics.height - 56)}px` }
+    viewportMetrics.keyboardOpen && viewportMetrics.height
+      ? { height: `${Math.max(240, viewportMetrics.height - (embedded ? 104 : 56))}px` }
       : undefined;
 
   return (
@@ -1511,10 +1911,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       style={containerStyle}
       className={
         embedded
-          ? 'h-full w-full flex flex-col overflow-hidden bg-[var(--bg)] pb-0'
+          ? `${containerStyle ? '' : 'h-full'} w-full flex flex-col overflow-hidden bg-[var(--bg)] pb-0`
           : `mx-auto max-w-[1600px] ${
               containerStyle
                 ? ''
+                : selectedConv
+                ? 'h-[calc(100dvh-3.5rem-env(safe-area-inset-top))] md:h-[calc(100dvh-3.5rem)]'
                 : 'h-[calc(100dvh-3.5rem-env(safe-area-inset-top)-3.75rem-env(safe-area-inset-bottom))] md:h-[calc(100dvh-3.5rem)]'
             } flex flex-col overflow-hidden bg-[var(--bg)] pb-0`
       }
@@ -1822,7 +2224,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 )}
               </div>
             ) : (
-              <div className="py-1">
+              <div className="py-1 divide-y divide-[var(--border-subtle)]/35">
                 {filteredConversations.map((conv) => {
                   const other = getParticipantOtherThan(conv, currentUser.uid);
                   if (!other) return null;
@@ -1839,7 +2241,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                       key={conv.id}
                       type="button"
                       onClick={() => setSelectedConvId(conv.id)}
-                      className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer ${
+                      className={`w-full min-h-[68px] flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#155EEF]/50 ${
                         isSelected
                           ? 'bg-[var(--surface)]'
                           : 'hover:bg-[var(--surface)]/55'
@@ -1872,12 +2274,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                               <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
                             )}
                             {convMuted && (
-                              <BellOff className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" />
+                              <BellOff className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" aria-label="Muted" />
                             )}
                           </div>
                           {relativeTime && (
                             <span
-                              className={`text-[11px] shrink-0 ${
+                              className={`text-[11px] tabular-nums shrink-0 ${
                                 unread > 0
                                   ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
                                   : 'text-[var(--ink-medium)]'
@@ -1918,7 +2320,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                               </span>
                             )}
                             {unread > 0 && (
-                              <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-[#155EEF] text-[10px] font-bold text-white">
+                              <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-[#155EEF] text-[10px] font-bold tabular-nums text-white">
                                 {unread > 99 ? '99+' : unread}
                               </span>
                             )}
@@ -1935,9 +2337,10 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
         {/* RIGHT CHAT THREAD PANEL */}
         <section
+          data-no-swipe="true"
           className={`${
             selectedConv ? 'flex' : 'hidden md:flex'
-          } flex-1 min-w-0 flex-col bg-[var(--bg)]`}
+          } flex-1 min-w-0 flex-col bg-[var(--bg)] overflow-x-hidden`}
         >
           {!selectedConv || !otherParticipant ? (
             <div className="flex-1 flex flex-col items-center justify-center px-6 text-center space-y-4">
@@ -1961,39 +2364,48 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           ) : (
             <>
               {/* Clean Chat Header */}
-              <div className="flex items-center justify-between gap-2 px-2.5 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg)]/95 backdrop-blur-sm shrink-0">
-                <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5 px-2 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg)]/95 backdrop-blur-sm shrink-0">
+                <div className="flex items-center gap-1 flex-1 min-w-0">
                   <button
                     type="button"
                     onClick={() => setSelectedConvId(null)}
                     aria-label="Back to inbox"
-                    className="md:hidden flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-[var(--card-hover)] text-[var(--ink)] cursor-pointer"
+                    className="md:hidden flex h-10 w-10 shrink-0 items-center justify-center rounded-full hover:bg-[var(--card-hover)] text-[var(--ink)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                   >
                     <ArrowLeft className="h-5 w-5" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setChatInfoOpen(true)}
-                    className="flex items-center gap-2.5 min-w-0 text-left rounded-xl py-1 pr-2 hover:bg-[var(--card-hover)]/50 transition-colors cursor-pointer"
+                    className="flex flex-1 items-center gap-2.5 min-w-0 text-left rounded-xl py-1 pr-2 hover:bg-[var(--card-hover)]/50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                   >
                     <div className="relative shrink-0">
                       <img
                         src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
                         alt={otherParticipant.name}
                         referrerPolicy="no-referrer"
-                        className="h-9 w-9 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
+                        className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]"
                       />
                       {peerStatus.online && !otherTyping && !isOtherBlocked && (
-                        <span className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-[var(--bg)]" />
+                        <span
+                          aria-label="Online"
+                          className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-[var(--bg)]"
+                        />
                       )}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1 min-w-0">
                         <span className="text-[14px] font-bold text-[var(--ink)] truncate leading-tight">
                           {otherParticipant.name}
                         </span>
                         {otherParticipant.verified && (
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
+                        )}
+                        {isMuted && (
+                          <BellOff
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--ink-medium)]"
+                            aria-label="Notifications muted"
+                          />
                         )}
                       </div>
                       <div
@@ -2033,7 +2445,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         }
                         aria-label={`Audio call ${otherParticipant.name}`}
                         title={isOnline ? 'Audio Call' : 'Reconnect to place a call'}
-                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                       >
                         <Phone className="h-[19px] w-[19px]" />
                       </button>
@@ -2049,7 +2461,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         }
                         aria-label={`Video call ${otherParticipant.name}`}
                         title={isOnline ? 'Video Call' : 'Reconnect to place a call'}
-                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer"
+                        className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] disabled:opacity-40 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                       >
                         <Video className="h-[21px] w-[21px]" />
                       </button>
@@ -2061,71 +2473,108 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     onClick={() => setChatInfoOpen(true)}
                     aria-label="Conversation info and privacy"
                     title="Chat Details & Privacy"
-                    className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+                    className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                   >
                     <Info className="h-[20px] w-[20px]" />
                   </button>
                 </div>
               </div>
 
-              {/* Collapsible In-Chat Search Bar */}
+              {/* Collapsible In-Chat Search Bar + Match Context List */}
               {inChatSearchOpen && (
-                <div className="flex items-center gap-2 px-3 sm:px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] shrink-0">
-                  <Search className="h-4 w-4 text-[var(--ink-medium)] shrink-0" />
-                  <input
-                    type="text"
-                    autoFocus
-                    value={inChatSearchQuery}
-                    onChange={(e) => {
-                      setInChatSearchQuery(e.target.value);
-                      setInChatSearchIdx(0);
-                    }}
-                    placeholder="Find in conversation..."
-                    className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none"
-                  />
-                  {inChatSearchQuery.trim() && (
-                    <span className="text-[11px] font-semibold text-[var(--ink-medium)] shrink-0">
-                      {searchMatches.length === 0
-                        ? '0/0'
-                        : `${Math.min(inChatSearchIdx + 1, searchMatches.length)}/${searchMatches.length}`}
-                    </span>
+                <div className="border-b border-[var(--border-subtle)] bg-[var(--surface)] shrink-0">
+                  <div className="flex items-center gap-2 px-3 sm:px-4 py-2">
+                    <Search className="h-4 w-4 text-[var(--ink-medium)] shrink-0" />
+                    <input
+                      type="text"
+                      autoFocus
+                      value={inChatSearchQuery}
+                      onChange={(e) => {
+                        setInChatSearchQuery(e.target.value);
+                        setInChatSearchIdx(0);
+                      }}
+                      placeholder="Search messages or filenames..."
+                      className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none"
+                    />
+                    {inChatSearchQuery.trim() && (
+                      <span className="text-[11px] font-semibold text-[var(--ink-medium)] tabular-nums shrink-0">
+                        {searchMatches.length === 0
+                          ? '0/0'
+                          : `${Math.min(inChatSearchIdx + 1, searchMatches.length)}/${searchMatches.length}`}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={searchMatches.length === 0}
+                      onClick={() => jumpToMatch(inChatSearchIdx - 1)}
+                      aria-label="Previous match"
+                      className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronUp className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={searchMatches.length === 0}
+                      onClick={() => jumpToMatch(inChatSearchIdx + 1)}
+                      aria-label="Next match"
+                      className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] disabled:opacity-35 cursor-pointer"
+                    >
+                      <ChevronDown className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInChatSearchOpen(false);
+                        setInChatSearchQuery('');
+                      }}
+                      aria-label="Close search"
+                      className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                  {inChatSearchQuery.trim() && searchMatchMessages.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto border-t border-[var(--border-subtle)]/70 divide-y divide-[var(--border-subtle)]/50 px-3 sm:px-4">
+                      {searchMatchMessages.map((m) => {
+                        const snippet = m.text || m.mediaName || m.sharedContent?.title || m.type;
+                        const isMineHit = m.senderId === currentUser.uid;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              const idx = searchMatches.indexOf(m.id);
+                              if (idx >= 0) setInChatSearchIdx(idx);
+                              scrollToMessageById(m.id);
+                            }}
+                            className="w-full py-2 text-left hover:bg-[var(--card-hover)]/60 rounded-lg px-1 transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--ink-medium)]">
+                              <span className="font-semibold text-[var(--ink)]">
+                                {isMineHit ? 'You' : otherParticipant.name}
+                              </span>
+                              <span className="tabular-nums shrink-0">
+                                {formatRelativeMessageTime(m.createdAt)}
+                              </span>
+                            </div>
+                            <div className="text-xs text-[var(--ink-medium)] truncate">{snippet}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    disabled={searchMatches.length === 0}
-                    onClick={() => jumpToMatch(inChatSearchIdx - 1)}
-                    aria-label="Previous match"
-                    className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronUp className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={searchMatches.length === 0}
-                    onClick={() => jumpToMatch(inChatSearchIdx + 1)}
-                    aria-label="Next match"
-                    className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronDown className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInChatSearchOpen(false);
-                      setInChatSearchQuery('');
-                    }}
-                    aria-label="Close search"
-                    className="flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--card-hover)] cursor-pointer"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
                 </div>
               )}
 
-              {/* Subtle Disappearing Preview Banner */}
+              {/* Disappearing Messages Banner */}
               {disappearingMode !== 'off' && (
                 <div className="flex items-center justify-center gap-1.5 px-3 py-1 bg-[#713BFF]/8 border-b border-[#713BFF]/15 text-[10px] font-semibold text-[#713BFF] dark:text-[#00CFE8]">
-                  <span>Disappearing preview: {disappearingMode} (local preference only)</span>
+                  <Clock className="h-3 w-3 shrink-0" />
+                  <span>
+                    {disappearingMode === '30d'
+                      ? 'Disappearing messages: 30d (local preview only)'
+                      : `Disappearing messages: ${disappearingMode} · expiry timestamp active`}
+                  </span>
                 </div>
               )}
 
@@ -2135,14 +2584,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   <Pin className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
                   <button
                     type="button"
-                    onClick={() => {
-                      const node = msgRefsMap.current.get(pinnedMessage.id);
-                      node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }}
+                    onClick={() => scrollToMessageById(pinnedMessage.id)}
                     className="flex-1 min-w-0 text-left cursor-pointer"
                   >
                     <div className="text-[11px] font-semibold text-[#155EEF] dark:text-[#00CFE8]">
-                      Pinned message
+                      Pinned message{pinnedMessages.length > 1 ? ` · ${pinnedMessages.length} total` : ''}
                     </div>
                     <div className="text-xs text-[var(--ink-medium)] truncate">
                       {pinnedMessage.text || pinnedMessage.mediaName || pinnedMessage.sharedContent?.title || pinnedMessage.type}
@@ -2161,32 +2607,53 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
               {/* Message Request Banner */}
               {isIncomingRequest && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-subtle)] bg-[#155EEF]/8">
-                  <div className="text-xs text-[var(--ink)]">
-                    <span className="font-bold">{otherParticipant.name}</span> wants to send you a message.
+                <div className="flex flex-col gap-2.5 px-3.5 sm:px-4 py-3 border-b border-[var(--border-subtle)] bg-[#155EEF]/8 shrink-0">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--ink)]">
+                      <span>{otherParticipant.name}</span> wants to send you a message
+                    </div>
+                    <p className="text-[11px] text-[var(--ink-medium)] mt-0.5 leading-snug">
+                      They won&apos;t know you accepted until you reply or tap Accept. Calls stay hidden until accepted.
+                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() =>
-                        void acceptMessageRequest(selectedConv.id, currentUser.uid).then(() => {
-                          setInboxTab('primary');
-                          showToast('Message request accepted.');
-                        })
+                        void acceptMessageRequest(selectedConv.id, currentUser.uid)
+                          .then(() => {
+                            setInboxTab('primary');
+                            showToast('Message request accepted.');
+                          })
+                          .catch((err) => {
+                            const detail =
+                              err instanceof Error && err.message.trim()
+                                ? err.message
+                                : 'Please check your connection and try again.';
+                            showToast(`Could not accept message request. ${detail}`, 'error');
+                          })
                       }
-                      className="rounded-full bg-[#155EEF] px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                      className="min-h-[38px] rounded-full bg-[#155EEF] hover:bg-[#1049C6] px-4 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer"
                     >
                       Accept
                     </button>
                     <button
                       type="button"
                       onClick={() =>
-                        void declineMessageRequest(selectedConv.id).then(() => {
-                          setSelectedConvId(null);
-                          showToast('Message request deleted.');
-                        })
+                        void declineMessageRequest(selectedConv.id)
+                          .then(() => {
+                            setSelectedConvId(null);
+                            showToast('Message request deleted.');
+                          })
+                          .catch((err) => {
+                            const detail =
+                              err instanceof Error && err.message.trim()
+                                ? err.message
+                                : 'Please check your connection and try again.';
+                            showToast(`Could not delete message request. ${detail}`, 'error');
+                          })
                       }
-                      className="rounded-full border border-[var(--ink-faint)] px-3.5 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                      className="min-h-[38px] rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
                     >
                       Delete
                     </button>
@@ -2199,9 +2666,22 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                           name: otherParticipant.name,
                         })
                       }
-                      className="rounded-full border border-rose-500/40 px-3.5 py-1.5 text-xs font-semibold text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                      className="min-h-[38px] rounded-full border border-rose-500/40 px-4 py-1.5 text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
                     >
                       Block
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReportTarget({
+                          id: otherParticipant.uid,
+                          type: 'user',
+                          label: `${otherParticipant.name} (${otherParticipant.handle || 'User'})`,
+                        })
+                      }
+                      className="min-h-[38px] rounded-full border border-amber-500/40 px-4 py-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 transition-colors cursor-pointer"
+                    >
+                      Report
                     </button>
                   </div>
                 </div>
@@ -2209,8 +2689,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
               {/* Messages scroll area */}
               <div
+                data-no-swipe="true"
                 onClick={() => setActiveActionMsgId(null)}
-                className={`flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-2 transition-colors ${activeTheme.threadBgClass}`}
+                className={`flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-4 space-y-2 transition-colors ${activeTheme.threadBgClass}`}
               >
                 {messagesError && (
                   <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 flex items-center gap-2">
@@ -2347,11 +2828,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         .slice(combinedMessages.findIndex((m) => m.id === msg.id) + 1)
                         .some((later) => later.senderId === currentUser.uid);
                     const delivery = deriveMessageDeliveryState(msg, selectedConv, currentUser.uid);
-                    const reactionsList = Object.entries(msg.reactions || {});
+                    const groupedReactions = groupMessageReactions(msg.reactions, currentUser.uid);
                     const myReaction = msg.reactions?.[currentUser.uid];
+                    const msgExpiresAtMs = getMessageExpiresAtMs(msg);
+                    const isPinnedMsg = pinnedMessages.some((pm) => pm.id === msg.id);
                     const showActions = activeActionMsgId === msg.id;
                     const isSearchMatch = searchMatches.includes(msg.id);
                     const isCurrentSearchMatch = searchMatches[inChatSearchIdx] === msg.id;
+                    const isHighlighted = highlightedMsgId === msg.id;
                     const isBigEmoji =
                       !msg.unsent &&
                       msg.type === 'text' &&
@@ -2379,216 +2863,269 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                             isFirstInGroup ? 'mt-2.5' : 'mt-0.5'
                           }`}
                         >
-                          <div className={`group flex items-end gap-2 max-w-[85%] sm:max-w-[70%] ${isMine ? 'flex-row-reverse' : 'flex-row'}`}>
-                            {!isMine && (
-                              isLastInGroup ? (
-                                <img
-                                  src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
-                                  alt={otherParticipant.name}
-                                  referrerPolicy="no-referrer"
-                                  className="h-7 w-7 rounded-full object-cover shrink-0 bg-[var(--thumb-bg)]"
-                                />
-                              ) : (
-                                <div className="h-7 w-7 shrink-0" />
-                              )
-                            )}
-
-                            <div className="relative space-y-0.5">
-                              {/* Reply quote */}
-                              {!msg.unsent && msg.replyTo && (
-                                <div
-                                  className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-1.5 text-[11px] text-[var(--ink-medium)] ${
-                                    isMine ? 'ml-auto' : ''
-                                  }`}
-                                >
-                                  <div className="font-semibold text-[var(--ink)]">
-                                    Replying to {msg.replyTo.senderName}
-                                  </div>
-                                  <div className="truncate max-w-[240px]">
-                                    {msg.replyTo.text || msg.replyTo.type}
-                                  </div>
-                                </div>
+                          <DmSwipeableMessage
+                            enabled={!msg.unsent && !isOtherBlocked}
+                            onReply={() => {
+                              setReplyTarget({
+                                messageId: msg.id,
+                                senderId: msg.senderId,
+                                senderName: isMine ? 'yourself' : otherParticipant.name,
+                                type: msg.type,
+                                text: msg.text || msg.sharedContent?.title || msg.mediaName || msg.type,
+                              });
+                              window.requestAnimationFrame(() => composerRef.current?.focus());
+                            }}
+                            className={`max-w-[85%] sm:max-w-[70%]`}
+                          >
+                            <div className={`group flex items-end gap-2 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}>
+                              {!isMine && (
+                                isLastInGroup ? (
+                                  <img
+                                    src={otherParticipant.avatar || DEFAULT_AVATAR_URL}
+                                    alt={otherParticipant.name}
+                                    referrerPolicy="no-referrer"
+                                    className="h-7 w-7 rounded-full object-cover shrink-0 bg-[var(--thumb-bg)]"
+                                  />
+                                ) : (
+                                  <div className="h-7 w-7 shrink-0" />
+                                )
                               )}
 
-                              {/* Bubble */}
-                              <div className="relative">
-                                <div
-                                  onClick={(e) => handleBubbleTap(e, msg)}
-                                  onTouchStart={() => handleBubbleTouchStart(msg)}
-                                  onTouchEnd={handleBubbleTouchEnd}
-                                  onTouchMove={handleBubbleTouchEnd}
-                                  className={`overflow-hidden transition-all select-none sm:select-text cursor-pointer ${
-                                    isBigEmoji
-                                      ? 'bg-transparent px-1 py-0.5'
-                                      : msg.unsent
-                                      ? `${bubbleRadius} border border-dashed border-[var(--ink-faint)] bg-transparent px-3.5 py-2 text-xs italic text-[var(--ink-medium)]`
-                                      : isMine
-                                      ? `${bubbleRadius} ${activeTheme.gradientClass}`
-                                      : `${bubbleRadius} ${activeTheme.incomingBubbleClass}`
-                                  } ${
-                                    isCurrentSearchMatch
-                                      ? 'ring-2 ring-[#00CFE8]'
-                                      : isSearchMatch
-                                      ? 'ring-1 ring-[#155EEF]/60'
-                                      : ''
-                                  }`}
-                                >
-                                  {msg.unsent ? (
-                                    <span>Message unsent</span>
-                                  ) : (
-                                    <>
-                                      {msg.type === 'image' && msg.mediaUrl && (
-                                        brokenImageIds.has(msg.id) ? (
-                                          <div className="flex items-center gap-2 px-3.5 py-4 text-xs opacity-80">
-                                            <ImageIcon className="h-4 w-4 shrink-0" />
-                                            <span>Image unavailable</span>
-                                          </div>
-                                        ) : (
-                                          <img
-                                            src={msg.mediaUrl}
-                                            alt={msg.mediaName || 'Shared photo'}
-                                            loading="lazy"
-                                            onError={() =>
-                                              setBrokenImageIds((prev) => new Set(prev).add(msg.id))
-                                            }
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              setLightboxMedia({ url: msg.mediaUrl!, kind: 'image' });
-                                            }}
-                                            className="max-h-72 w-full object-cover"
-                                          />
-                                        )
-                                      )}
+                              <div className="relative space-y-0.5 min-w-0">
+                                {/* Reply quote (tap to jump to original message) */}
+                                {!msg.unsent && msg.replyTo && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (msg.replyTo?.messageId) {
+                                        scrollToMessageById(msg.replyTo.messageId);
+                                      }
+                                    }}
+                                    className={`block rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-1.5 text-left text-[11px] text-[var(--ink-medium)] max-w-full hover:bg-[var(--card-hover)]/70 transition-colors cursor-pointer ${
+                                      isMine ? 'ml-auto' : ''
+                                    }`}
+                                  >
+                                    <div className="font-semibold text-[var(--ink)] truncate">
+                                      Replying to {msg.replyTo.senderName}
+                                    </div>
+                                    <div className="truncate max-w-[220px] [overflow-wrap:anywhere]">
+                                      {msg.replyTo.text || msg.replyTo.type}
+                                    </div>
+                                  </button>
+                                )}
 
-                                      {msg.type === 'video' && msg.mediaUrl && (
-                                        <video
-                                          src={msg.mediaUrl}
-                                          controls
-                                          playsInline
-                                          preload="metadata"
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="max-h-72 w-full bg-black"
-                                        />
-                                      )}
-
-                                      {msg.type === 'document' && msg.mediaUrl && (
-                                        <a
-                                          href={msg.mediaUrl}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="flex items-center gap-2.5 px-3.5 py-2.5 min-w-[200px] hover:opacity-90"
-                                        >
-                                          <FileText className="h-5 w-5 shrink-0" />
-                                          <div className="min-w-0 flex-1">
-                                            <div className="text-xs font-semibold truncate">
-                                              {msg.mediaName || 'Document'}
+                                {/* Bubble */}
+                                <div className="relative">
+                                  <div
+                                    onClick={(e) => handleBubbleTap(e, msg)}
+                                    onTouchStart={() => handleBubbleTouchStart(msg)}
+                                    onTouchEnd={handleBubbleTouchEnd}
+                                    onTouchMove={handleBubbleTouchEnd}
+                                    style={
+                                      !isBigEmoji && !msg.unsent && isMine
+                                        ? outgoingBubbleInlineStyle
+                                        : undefined
+                                    }
+                                    className={`overflow-hidden transition-all select-none sm:select-text cursor-pointer ${
+                                      isBigEmoji
+                                        ? 'bg-transparent px-1 py-0.5'
+                                        : msg.unsent
+                                        ? `${bubbleRadius} border border-dashed border-[var(--ink-faint)] bg-transparent px-3.5 py-2 text-xs italic text-[var(--ink-medium)]`
+                                        : isMine
+                                        ? `${bubbleRadius} ${activeTheme.id === 'custom' ? '' : activeTheme.gradientClass}`
+                                        : `${bubbleRadius} ${activeTheme.incomingBubbleClass}`
+                                    } ${
+                                      isCurrentSearchMatch || isHighlighted
+                                        ? 'ring-2 ring-[#00CFE8]'
+                                        : isSearchMatch
+                                        ? 'ring-1 ring-[#155EEF]/60'
+                                        : ''
+                                    }`}
+                                  >
+                                    {msg.unsent ? (
+                                      <span>Message unsent</span>
+                                    ) : (
+                                      <>
+                                        {msg.type === 'image' && isSafeMediaUrl(msg.mediaUrl, true) && (
+                                          brokenImageIds.has(msg.id) ? (
+                                            <div className="flex items-center gap-2 px-3.5 py-4 text-xs opacity-80">
+                                              <ImageIcon className="h-4 w-4 shrink-0" />
+                                              <span>Image unavailable</span>
                                             </div>
-                                            {msg.mediaSize ? (
-                                              <div className="text-[10px] opacity-75">
-                                                {formatFileSize(msg.mediaSize)}
-                                              </div>
-                                            ) : null}
-                                          </div>
-                                        </a>
-                                      )}
-
-                                      {msg.type === 'audio' && msg.mediaUrl && (
-                                        <div
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="flex items-center gap-2 px-3 py-2 min-w-[220px]"
-                                        >
-                                          <Mic className="h-4 w-4 shrink-0" />
-                                          <audio src={msg.mediaUrl} controls className="h-8 flex-1 min-w-0" />
-                                        </div>
-                                      )}
-
-                                      {(msg.type === 'video_share' || msg.type === 'reel_share') &&
-                                        msg.sharedContent && (
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              if (msg.sharedContent!.kind === 'reel') {
-                                                onPlayReel(msg.sharedContent!.id);
-                                              } else {
-                                                onPlayVideo(msg.sharedContent!.id);
+                                          ) : (
+                                            <img
+                                              src={msg.mediaUrl}
+                                              alt={msg.mediaName || 'Shared photo'}
+                                              loading="lazy"
+                                              onError={() =>
+                                                setBrokenImageIds((prev) => new Set(prev).add(msg.id))
                                               }
-                                            }}
-                                            className="block w-full min-w-[220px] max-w-[280px] text-left bg-black/15 hover:bg-black/25 transition-colors cursor-pointer"
-                                          >
-                                            <div className="relative aspect-video bg-black/40 overflow-hidden">
-                                              {msg.sharedContent.poster && (
-                                                <img
-                                                  src={msg.sharedContent.poster}
-                                                  alt={msg.sharedContent.title}
-                                                  className="h-full w-full object-cover"
-                                                />
-                                              )}
-                                              <div className="absolute inset-0 flex items-center justify-center bg-black/25">
-                                                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-white/90 text-[#080D1C] shadow-lg">
-                                                  <Play className="h-4.5 w-4.5 fill-current ml-0.5" />
-                                                </div>
-                                              </div>
-                                              <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-white">
-                                                {msg.sharedContent.kind === 'reel' ? (
-                                                  <>
-                                                    <Sparkles className="h-2.5 w-2.5" /> Reel
-                                                  </>
-                                                ) : (
-                                                  <>
-                                                    <Film className="h-2.5 w-2.5" /> Video
-                                                  </>
-                                                )}
-                                              </span>
-                                            </div>
-                                            <div className="px-3 py-2">
-                                              <div className="text-xs font-bold line-clamp-2">
-                                                {msg.sharedContent.title}
-                                              </div>
-                                              <div className="text-[11px] opacity-80 truncate mt-0.5">
-                                                {msg.sharedContent.channelName}
-                                              </div>
-                                            </div>
-                                          </button>
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setLightboxMedia({ url: msg.mediaUrl!, kind: 'image' });
+                                              }}
+                                              className="max-h-72 w-full object-cover"
+                                            />
+                                          )
                                         )}
 
-                                      {msg.text && (
-                                        <div
-                                          className={
-                                            isBigEmoji
-                                              ? 'text-4xl leading-none py-1'
-                                              : 'px-3.5 py-2 text-sm whitespace-pre-wrap break-words leading-snug'
-                                          }
-                                        >
-                                          {msg.text}
-                                        </div>
-                                      )}
-                                    </>
+                                        {msg.type === 'video' && isSafeMediaUrl(msg.mediaUrl, true) && (
+                                          <video
+                                            src={msg.mediaUrl}
+                                            controls
+                                            playsInline
+                                            preload="metadata"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="max-h-72 w-full bg-black"
+                                          />
+                                        )}
+
+                                        {msg.type === 'document' && isSafeMediaUrl(msg.mediaUrl, false) && (
+                                          <a
+                                            href={msg.mediaUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="flex items-center gap-2.5 px-3.5 py-2.5 min-w-[200px] hover:opacity-90"
+                                          >
+                                            <span className="flex h-9 w-9 shrink-0 flex-col items-center justify-center rounded-lg bg-black/15">
+                                              <FileText className="h-4 w-4 shrink-0" />
+                                              <span className="text-[7px] font-extrabold leading-none">
+                                                {getDocumentTypeLabel(msg.mediaMimeType, msg.mediaName)}
+                                              </span>
+                                            </span>
+                                            <div className="min-w-0 flex-1">
+                                              <div className="text-xs font-semibold truncate">
+                                                {msg.mediaName || 'Document'}
+                                              </div>
+                                              <div className="text-[10px] opacity-75">
+                                                {getDocumentTypeLabel(msg.mediaMimeType, msg.mediaName)}
+                                                {msg.mediaSize ? ` · ${formatFileSize(msg.mediaSize)}` : ''}
+                                              </div>
+                                            </div>
+                                          </a>
+                                        )}
+
+                                        {msg.type === 'audio' && (
+                                          <div
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="px-3 py-2"
+                                          >
+                                            <DmVoiceMessagePlayer
+                                              url={msg.mediaUrl}
+                                              durationSec={msg.audioDurationSec}
+                                              seedKey={msg.id}
+                                              outgoing={isMine}
+                                            />
+                                          </div>
+                                        )}
+
+                                        {(msg.type === 'video_share' || msg.type === 'reel_share') &&
+                                          msg.sharedContent && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                if (msg.sharedContent!.kind === 'reel') {
+                                                  onPlayReel(msg.sharedContent!.id);
+                                                } else {
+                                                  onPlayVideo(msg.sharedContent!.id);
+                                                }
+                                              }}
+                                              className="block w-full min-w-[220px] max-w-[280px] text-left bg-black/15 hover:bg-black/25 transition-colors cursor-pointer"
+                                            >
+                                              <div className="relative aspect-video bg-black/40 overflow-hidden">
+                                                {msg.sharedContent.poster && isSafeMediaUrl(msg.sharedContent.poster, false) && (
+                                                  <img
+                                                    src={msg.sharedContent.poster}
+                                                    alt={msg.sharedContent.title}
+                                                    className="h-full w-full object-cover"
+                                                  />
+                                                )}
+                                                <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+                                                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-white/90 text-[#080D1C] shadow-lg">
+                                                    <Play className="h-4.5 w-4.5 fill-current ml-0.5" />
+                                                  </div>
+                                                </div>
+                                                <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                                  {msg.sharedContent.kind === 'reel' ? (
+                                                    <>
+                                                      <Sparkles className="h-2.5 w-2.5" /> Reel
+                                                    </>
+                                                  ) : (
+                                                    <>
+                                                      <Film className="h-2.5 w-2.5" /> Video
+                                                    </>
+                                                  )}
+                                                </span>
+                                              </div>
+                                              <div className="px-3 py-2">
+                                                <div className="text-xs font-bold line-clamp-2">
+                                                  {msg.sharedContent.title}
+                                                </div>
+                                                <div className="text-[11px] opacity-80 truncate mt-0.5">
+                                                  {msg.sharedContent.channelName}
+                                                </div>
+                                              </div>
+                                            </button>
+                                          )}
+
+                                        {msg.text && (
+                                          <div
+                                            className={
+                                              isBigEmoji
+                                                ? 'text-4xl leading-none py-1'
+                                                : 'px-3.5 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-snug'
+                                            }
+                                          >
+                                            {msg.text}
+                                          </div>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+
+                                  {/* Double-tap floating heart burst */}
+                                  {heartBurstMsgId === msg.id && (
+                                    <span className="pointer-events-none absolute left-1/2 top-1/2 z-20 vio-heart-pop">
+                                      <Heart className="h-12 w-12 fill-rose-500 text-rose-500 drop-shadow-xl" />
+                                    </span>
                                   )}
                                 </div>
 
-                                {/* Double-tap floating heart burst */}
-                                {heartBurstMsgId === msg.id && (
-                                  <span className="pointer-events-none absolute left-1/2 top-1/2 z-20 vio-heart-pop">
-                                    <Heart className="h-12 w-12 fill-rose-500 text-rose-500 drop-shadow-xl" />
-                                  </span>
+                                {/* Grouped Reaction pills with counts (tap to toggle own reaction) */}
+                                {groupedReactions.length > 0 && !msg.unsent && (
+                                  <div className={`flex flex-wrap gap-1 -mt-2 relative z-10 px-2 ${isMine ? 'justify-end' : 'justify-start'}`}>
+                                    {groupedReactions.map((r) => (
+                                      <button
+                                        key={r.emoji}
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void toggleMessageReaction(
+                                            selectedConv.id,
+                                            msg.id,
+                                            currentUser.uid,
+                                            r.emoji,
+                                            myReaction
+                                          );
+                                        }}
+                                        aria-label={`${r.emoji} reaction count ${r.count}`}
+                                        className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.5 text-xs shadow-sm cursor-pointer transition-colors ${
+                                          r.reactedByMe
+                                            ? 'border-[#155EEF]/60 bg-[#155EEF]/15 text-[var(--ink)]'
+                                            : 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--ink)] hover:bg-[var(--card-hover)]'
+                                        }`}
+                                      >
+                                        <span>{r.emoji}</span>
+                                        {r.count > 1 && (
+                                          <span className="text-[10px] font-bold tabular-nums">{r.count}</span>
+                                        )}
+                                      </button>
+                                    ))}
+                                  </div>
                                 )}
-                              </div>
-
-                              {/* Reaction pills (overlapping bottom edge) */}
-                              {reactionsList.length > 0 && !msg.unsent && (
-                                <div className={`flex gap-1 -mt-2 relative z-10 px-2 ${isMine ? 'justify-end' : 'justify-start'}`}>
-                                  {reactionsList.map(([uid, emoji]) => (
-                                    <span
-                                      key={uid}
-                                      className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-1.5 py-0.5 text-xs shadow-sm"
-                                    >
-                                      {emoji}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
 
                             {/* Floating action bar */}
                             {showActions && !msg.unsent && (
@@ -2651,13 +3188,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  title={pinnedMessage?.id === msg.id ? 'Unpin' : 'Pin'}
+                                  title={isPinnedMsg ? 'Unpin' : 'Pin'}
                                   onClick={() => void handleTogglePin(msg)}
                                   className={`rounded-lg p-1.5 hover:bg-[var(--card-hover)] cursor-pointer ${
-                                    pinnedMessage?.id === msg.id ? 'text-[#155EEF] dark:text-[#00CFE8]' : ''
+                                    isPinnedMsg ? 'text-[#155EEF] dark:text-[#00CFE8]' : ''
                                   }`}
                                 >
-                                  {pinnedMessage?.id === msg.id ? (
+                                  {isPinnedMsg ? (
                                     <PinOff className="h-3.5 w-3.5" />
                                   ) : (
                                     <Pin className="h-3.5 w-3.5" />
@@ -2747,20 +3284,33 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 )}
                               </div>
                             )}
+                            </div>
                           </div>
-                        </div>
+                          </DmSwipeableMessage>
 
-                        {/* Time + receipt indicator (only on last in group, failed, queued, sending, or latest mine) */}
+                        {/* Time + expiry + receipt indicator (only on last in group, failed, queued, sending, or latest mine) */}
                         {(isLastInGroup || isLastMine || delivery === 'failed' || delivery === 'queued' || delivery === 'sending') && (
                           <div
                             className={`mt-0.5 flex items-center gap-1 text-[10px] text-[var(--ink-medium)] px-1 ${
                               !isMine ? 'ml-9' : ''
                             }`}
                           >
-                            <span title={formatExactTimestamp(msg.createdAt)}>
+                            <span
+                              title={formatExactTimestamp(msg.createdAt)}
+                              className="tabular-nums whitespace-nowrap"
+                            >
                               {formatBubbleTime(msg.createdAt)}
                               {msg.isEdited ? ' · Edited' : ''}
                             </span>
+                            {msgExpiresAtMs && (
+                              <span
+                                title={`Expires ${formatExactTimestamp(msgExpiresAtMs)}`}
+                                className="inline-flex items-center gap-0.5 text-[#713BFF] dark:text-[#00CFE8] font-medium whitespace-nowrap"
+                              >
+                                <Clock className="h-2.5 w-2.5" />
+                                {formatExpiryCountdown(msgExpiresAtMs)}
+                              </span>
+                            )}
                             {isMine && delivery === 'failed' && (
                               <button
                                 type="button"
@@ -2787,7 +3337,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                             )}
                             {isMine && delivery === 'sending' && <span>Sending...</span>}
                             {isLastMine && delivery === 'seen' && (
-                              <span className="inline-flex items-center gap-0.5 text-[#00CFE8] font-semibold">
+                              <span className="inline-flex items-center gap-0.5 text-[#155EEF] dark:text-[#00CFE8] font-semibold">
                                 <CheckCheck className="h-3 w-3" /> Seen
                               </span>
                             )}
@@ -2841,32 +3391,77 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 </div>
               )}
 
-              {/* Retry failed upload banner */}
+              {/* Failed upload banner (preserves local preview & only shows Retry when retryable) */}
               {failedUpload && uploadProgress === null && (
-                <div className="px-4 py-2 border-t border-rose-500/25 bg-rose-500/10 flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0 flex-1 text-rose-600 dark:text-rose-300 truncate">
-                    <strong>{failedUpload.file.name}</strong>: {failedUpload.error}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        failedUpload.kind === 'document'
-                          ? void performDocumentUpload(failedUpload.file)
-                          : void performMediaUpload(failedUpload.file)
-                      }
-                      className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
-                    >
-                      <RefreshCw className="h-3 w-3" /> Retry
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFailedUpload(null)}
-                      aria-label="Dismiss upload error"
-                      className="p-1 text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                <div className="px-3 sm:px-4 py-2.5 border-t border-rose-500/25 bg-rose-500/10 flex items-start gap-2.5 text-xs">
+                  {failedUpload.previewUrl && isSafeMediaUrl(failedUpload.previewUrl, true) && (
+                    <div className="h-12 w-12 shrink-0 rounded-lg overflow-hidden bg-black/80 ring-1 ring-rose-500/25">
+                      {failedUpload.mediaKind === 'video' ? (
+                        <video
+                          src={failedUpload.previewUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          aria-label={`Local preview of ${failedUpload.file.name}`}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={failedUpload.previewUrl}
+                          alt={failedUpload.file.name}
+                          className="h-full w-full object-cover"
+                        />
+                      )}
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-semibold text-rose-700 dark:text-rose-200 break-words leading-snug">
+                        {failedUpload.retryable ? 'Upload paused' : 'Cloud upload unavailable'} ·{' '}
+                        <span className="font-normal">{failedUpload.file.name}</span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleDismissFailedUpload}
+                        aria-label="Dismiss upload error"
+                        className="p-0.5 -m-0.5 text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-rose-600 dark:text-rose-300 leading-snug break-words">
+                      {failedUpload.error}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      {failedUpload.retryable && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            failedUpload.kind === 'document'
+                              ? void performDocumentUpload(failedUpload.file, {
+                                  caption: failedUpload.caption,
+                                  clientId: failedUpload.clientId,
+                                })
+                              : void performMediaUpload(failedUpload.file, {
+                                  previewUrl: failedUpload.previewUrl,
+                                  mediaKind: failedUpload.mediaKind,
+                                  caption: failedUpload.caption,
+                                  clientId: failedUpload.clientId,
+                                })
+                          }
+                          className="inline-flex items-center gap-1 rounded-full bg-rose-600 hover:bg-rose-700 px-3 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          <RefreshCw className="h-3 w-3" /> Retry
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleDismissFailedUpload}
+                        className="rounded-full px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-medium)] hover:bg-rose-500/15 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -2890,7 +3485,15 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 sm:px-4 py-2 space-y-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shrink-0">
+                <div
+                  className={`border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 sm:px-4 pt-2 space-y-2 shrink-0 ${
+                    viewportMetrics.keyboardOpen
+                      ? 'pb-2'
+                      : selectedConv
+                      ? 'pb-[max(0.5rem,env(safe-area-inset-bottom))]'
+                      : 'pb-2'
+                  }`}
+                >
                   {/* Edit bar */}
                   {editingMsg && (
                     <div className="flex items-center justify-between gap-2 rounded-2xl bg-[#155EEF]/10 border border-[#155EEF]/25 px-3 py-1.5 text-xs">
@@ -2997,77 +3600,70 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     </div>
                   )}
 
-                  {/* Recorded voice note preview */}
-                  {recordedVoiceUrl && !isRecording && (
-                    <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 space-y-1.5">
-                      <audio
-                        ref={voiceAudioRef}
-                        src={recordedVoiceUrl}
-                        onPlay={() => setIsVoicePlaying(true)}
-                        onPause={() => setIsVoicePlaying(false)}
-                        onEnded={() => setIsVoicePlaying(false)}
-                        className="hidden"
-                      />
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const audio = voiceAudioRef.current;
-                            if (!audio) return;
-                            if (isVoicePlaying) audio.pause();
-                            else {
-                              audio.playbackRate = voicePlaybackRate;
-                              void audio.play();
-                            }
-                          }}
-                          aria-label={isVoicePlaying ? 'Pause voice preview' : 'Play voice preview'}
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#155EEF] text-white cursor-pointer"
-                        >
-                          {isVoicePlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 fill-current ml-0.5" />}
-                        </button>
-                        <div className="flex-1 min-w-0">
-                          <div className="text-xs font-semibold text-[var(--ink)]">Voice note preview</div>
-                          <div className="text-[10px] font-mono text-[var(--ink-medium)]">
-                            {formatRecordingSeconds(recordedVoiceDuration)}
+                  {/* Voice note recorder & preview moved inline into composer bar */}
+
+                  {/* Staged image / video preview before sending */}
+                  {pendingMedia && uploadProgress === null && (
+                    pendingMedia.kind === 'video' ? (
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-2.5 space-y-2">
+                        <video
+                          src={pendingMedia.previewUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          aria-label={`Preview ${pendingMedia.file.name}`}
+                          className="w-full max-h-48 sm:max-h-56 rounded-xl bg-black ring-1 ring-[var(--border-subtle)]"
+                        />
+                        <div className="flex items-center gap-2.5 px-0.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-[var(--ink)] truncate">
+                              Video ready to send
+                            </div>
+                            <div className="text-[11px] text-[var(--ink-medium)] truncate">
+                              {pendingMedia.file.name} ·{' '}
+                              <span className="tabular-nums">{formatFileSize(pendingMedia.file.size)}</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleClearPendingMedia}
+                            aria-label="Remove selected video"
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-2.5 flex items-center gap-3">
+                        <div className="relative h-16 w-16 sm:h-20 sm:w-20 shrink-0 rounded-xl overflow-hidden bg-black/80 ring-1 ring-[var(--border-subtle)]">
+                          <img
+                            src={pendingMedia.previewUrl}
+                            alt={pendingMedia.file.name}
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[var(--ink)] truncate">
+                            Photo ready to send
+                          </div>
+                          <div className="text-[11px] text-[var(--ink-medium)] truncate mt-0.5">
+                            {pendingMedia.file.name}
+                          </div>
+                          <div className="text-[11px] text-[var(--ink-medium)] tabular-nums">
+                            {formatFileSize(pendingMedia.file.size)} · Add a caption below
                           </div>
                         </div>
                         <button
                           type="button"
-                          onClick={() => {
-                            const next: 1 | 1.5 | 2 = voicePlaybackRate === 1 ? 1.5 : voicePlaybackRate === 1.5 ? 2 : 1;
-                            setVoicePlaybackRate(next);
-                            if (voiceAudioRef.current) voiceAudioRef.current.playbackRate = next;
-                          }}
-                          className="rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-subtle)] px-2 py-1 text-[10px] font-bold text-[var(--ink)] cursor-pointer"
+                          onClick={handleClearPendingMedia}
+                          aria-label="Remove selected media"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50"
                         >
-                          {voicePlaybackRate}x
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleDiscardVoiceRecording}
-                          aria-label="Discard voice recording"
-                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            showToast(
-                              'Storage allows audio (<= 10 MB), but sending in chat awaits enabling audio type in Firestore rules.',
-                              'error'
-                            );
-                          }}
-                          aria-label="Send voice note"
-                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} cursor-pointer`}
-                        >
-                          <Send className="h-3.5 w-3.5" />
+                          <X className="h-4 w-4" />
                         </button>
                       </div>
-                      <p className="text-[10px] text-[var(--ink-medium)]">
-                        Firebase Storage allows audio up to 10 MB; Firestore messages rules need the audio type added to deliver in chat.
-                      </p>
-                    </div>
+                    )
                   )}
 
                   <input
@@ -3093,48 +3689,25 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     className="hidden"
                   />
 
-                  {/* Instagram-style Rounded Pill Composer */}
-                  {isRecording ? (
-                    <div className="flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-3 py-1.5">
-                      <span className="h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
-                      <span className="text-xs font-bold text-rose-600 dark:text-rose-400 font-mono shrink-0">
-                        {formatRecordingSeconds(recordingSeconds)}
-                      </span>
-                      <div className="flex-1 flex items-center gap-0.5 overflow-hidden px-1">
-                        {Array.from({ length: 18 }).map((_, i) => (
-                          <span
-                            key={i}
-                            className="flex-1 h-3 rounded-full bg-rose-500/50 animate-pulse"
-                            style={{ animationDelay: `${(i % 6) * 110}ms` }}
-                          />
-                        ))}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleDiscardVoiceRecording}
-                        aria-label="Cancel recording"
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleStopVoiceRecording}
-                        aria-label="Stop recording"
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-700 cursor-pointer"
-                      >
-                        <Square className="h-3.5 w-3.5 fill-current" />
-                      </button>
-                    </div>
+                  {/* Instagram-style Rounded Pill Composer / Voice Recorder */}
+                  {voiceRecorderOpen ? (
+                    <DmVoiceRecorder
+                      disabled={isOtherBlocked}
+                      onCancel={() => setVoiceRecorderOpen(false)}
+                      onSendAudio={handleSendVoiceBlob}
+                    />
                   ) : (
-                    <div className="flex items-end gap-1 rounded-[26px] border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-1.5 focus-within:border-[var(--ink-medium)]/50 transition-colors">
+                    <div className="flex items-end gap-1 rounded-[26px] border border-[var(--border-subtle)] bg-[var(--surface)] px-1.5 py-1.5 focus-within:border-[#155EEF]/55 transition-colors">
                       {/* Camera shortcut */}
                       <button
                         type="button"
                         onClick={() => cameraInputRef.current?.click()}
                         title="Camera"
                         aria-label="Open camera"
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} hover:opacity-90 transition-opacity cursor-pointer`}
+                        style={outgoingBubbleInlineStyle}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+                          activeTheme.id === 'custom' ? '' : activeTheme.gradientClass
+                        } hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50`}
                       >
                         <Camera className="h-[18px] w-[18px]" />
                       </button>
@@ -3145,22 +3718,37 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         rows={1}
                         value={draft}
                         onChange={(e) => handleDraftChange(e.target.value)}
+                        onBlur={flushPendingDraftSync}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.shiftKey) {
                             e.preventDefault();
-                            void handleSendText();
+                            if (pendingMedia) {
+                              void handleSendPendingMedia();
+                            } else {
+                              void handleSendText();
+                            }
                           }
                         }}
-                        placeholder="Message..."
+                        placeholder={pendingMedia ? 'Add a caption...' : 'Message...'}
                         className="flex-1 min-w-0 max-h-[110px] resize-none bg-transparent px-2 py-2 text-[14px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none leading-snug"
                       />
 
-                      {draft.trim() ? (
+                      {draft.trim() || pendingMedia ? (
                         <button
                           type="button"
-                          onClick={() => void handleSendText()}
-                          aria-label="Send message"
-                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${activeTheme.gradientClass} hover:opacity-90 transition-all cursor-pointer`}
+                          disabled={uploadProgress !== null}
+                          onClick={() => {
+                            if (pendingMedia) {
+                              void handleSendPendingMedia();
+                            } else {
+                              void handleSendText();
+                            }
+                          }}
+                          aria-label={pendingMedia ? 'Send attachment' : 'Send message'}
+                          style={outgoingBubbleInlineStyle}
+                          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+                            activeTheme.id === 'custom' ? '' : activeTheme.gradientClass
+                          } hover:opacity-90 disabled:opacity-50 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#155EEF]/50`}
                         >
                           <Send className="h-4 w-4" />
                         </button>
@@ -3168,7 +3756,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         <div className="flex items-center gap-0.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => void handleStartVoiceRecording()}
+                            onClick={() => {
+                              setShowEmojiPicker(false);
+                              setShowAttachMenu(false);
+                              setVoiceRecorderOpen(true);
+                            }}
                             title="Record voice note"
                             aria-label="Record voice note"
                             className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer"
@@ -3258,7 +3850,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                   }}
                                   className="flex w-full items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-[var(--card-hover)] cursor-pointer"
                                 >
-                                  <Shield className="h-4 w-4 text-[#00CFE8]" />
+                                  <Shield className="h-4 w-4 text-[#155EEF] dark:text-[#00CFE8]" />
                                   <span className="font-semibold">Chat Details &amp; Privacy</span>
                                 </button>
                               </div>
@@ -3334,7 +3926,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1 text-sm font-semibold text-[var(--ink)] truncate">
                         <span className="truncate">{u.name}</span>
-                        {u.verified && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#00CFE8]" />}
+                        {u.verified && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />}
                       </div>
                       {u.handle && <div className="text-xs text-[var(--ink-medium)] truncate">{u.handle}</div>}
                     </div>
@@ -3477,6 +4069,24 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         draft={privacyDraft}
         blockedCount={blockedUserIds.size}
         restrictedCount={restrictedUserIds.size}
+        blockedUsers={blockedUserSummaries}
+        restrictedUsers={restrictedUserSummaries}
+        onUnblockUser={(uid) => {
+          const name = privacyUserLookup.get(uid)?.name || `User ${uid.slice(0, 6)}`;
+          void unblockUserDm(currentUser.uid, uid).then(() =>
+            showToast(`Unblocked ${name}.`)
+          );
+        }}
+        onUnrestrictUser={(uid) => {
+          const name = privacyUserLookup.get(uid)?.name || `User ${uid.slice(0, 6)}`;
+          const next = new Set(restrictedUserIds);
+          next.delete(uid);
+          setRestrictedUserIds(next);
+          saveRestrictedUserIds(currentUser.uid, next);
+          void syncRestrictedUsers(currentUser.uid, next)
+            .then(() => showToast(`${name} unrestricted.`))
+            .catch(() => showToast(`${name} unrestricted on this device.`));
+        }}
         saving={savingPrivacy}
         onChange={setPrivacyDraft}
         onClose={() => setPrivacyModalOpen(false)}
@@ -3588,10 +4198,17 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           isBlocked={isOtherBlocked}
           canCall={Boolean(onStartCall && isOnline && !isOtherBlocked && !isIncomingRequest)}
           themeId={chatThemeId}
+          customThemeColor={customThemeColor}
           disappearingMode={disappearingMode}
           messages={combinedMessages}
+          pinnedMessages={pinnedMessages}
           onSelectTheme={handleSelectTheme}
           onSelectDisappearing={handleSelectDisappearing}
+          onJumpToMessage={scrollToMessageById}
+          onUnpinMessage={(msgId) => {
+            const target = pinnedMessages.find((m) => m.id === msgId);
+            if (target) void handleTogglePin(target);
+          }}
           onViewProfile={() => {
             if (otherParticipant.channelId) onOpenChannel(otherParticipant.channelId);
           }}
