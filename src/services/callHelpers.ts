@@ -91,14 +91,29 @@ export function shouldSurfaceIncomingCall(params: {
   currentUserId: string;
   activeCallId: string | null;
   blockedUserIds: Set<string>;
+  callPrivacySetting?: 'everyone' | 'following' | 'none';
+  isCallerFollowed?: boolean;
+  isConversationCallMuted?: boolean;
   now?: number;
 }): 'ring' | 'busy' | 'ignore' {
-  const { call, currentUserId, activeCallId, blockedUserIds, now = Date.now() } = params;
+  const {
+    call,
+    currentUserId,
+    activeCallId,
+    blockedUserIds,
+    callPrivacySetting = 'everyone',
+    isCallerFollowed = false,
+    isConversationCallMuted = false,
+    now = Date.now(),
+  } = params;
   if (call.calleeId !== currentUserId) return 'ignore';
   if (call.callerId === currentUserId) return 'ignore';
   if (call.status !== 'ringing') return 'ignore';
   if (isCallStale(call, now)) return 'ignore';
   if (blockedUserIds.has(call.callerId)) return 'ignore';
+  if (isConversationCallMuted) return 'ignore';
+  if (callPrivacySetting === 'none') return 'ignore';
+  if (callPrivacySetting === 'following' && !isCallerFollowed) return 'ignore';
   if (activeCallId && activeCallId !== call.id) return 'busy';
   return 'ring';
 }
@@ -144,4 +159,85 @@ export function buildDefaultIceServers(): RTCIceServer[] {
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun3.l.google.com:19302' },
   ];
+}
+
+/**
+ * Checks whether the callee genuinely follows the caller using authenticated
+ * `followers` document creator IDs (channel ID or owner UID). Fails closed (`false`).
+ */
+export function isCallerFollowedByUser(
+  call: Pick<CallSessionDocument, 'callerId' | 'callerProfile'>,
+  followedIds: ReadonlySet<string> | null | undefined
+): boolean {
+  if (!followedIds || followedIds.size === 0) return false;
+  if (call.callerId && followedIds.has(call.callerId)) return true;
+  const channelId = call.callerProfile?.channelId?.trim();
+  if (channelId && followedIds.has(channelId)) return true;
+  if (call.callerId && followedIds.has(`channel-${call.callerId}`)) return true;
+  return false;
+}
+
+const ALLOWED_ICE_SCHEMES = ['stun:', 'stuns:', 'turn:', 'turns:'];
+const MAX_SDP_BYTES = 65_536;
+const MAX_ICE_CANDIDATE_CHARS = 4_096;
+
+/**
+ * Filters ICE server entries to safe WebRTC schemes only (stun/stuns/turn/turns)
+ * and caps the list length to prevent untrusted server configuration injection.
+ */
+export function validateIceServers(input: unknown): RTCIceServer[] {
+  if (!Array.isArray(input)) return [];
+  const valid: RTCIceServer[] = [];
+  for (const entry of input) {
+    if (!entry || typeof entry !== 'object') continue;
+    const raw = entry as { urls?: unknown; username?: unknown; credential?: unknown };
+    const urlsList = typeof raw.urls === 'string'
+      ? [raw.urls]
+      : Array.isArray(raw.urls)
+        ? raw.urls.filter((u): u is string => typeof u === 'string')
+        : [];
+    const safeUrls = urlsList
+      .map((u) => u.trim())
+      .filter((u) => {
+        const lower = u.toLowerCase();
+        return u.length > 5 && u.length <= 256 && ALLOWED_ICE_SCHEMES.some((p) => lower.startsWith(p));
+      });
+    if (safeUrls.length === 0) continue;
+    const server: RTCIceServer = { urls: safeUrls.length === 1 ? safeUrls[0] : safeUrls };
+    if (typeof raw.username === 'string' && raw.username.length <= 256) {
+      server.username = raw.username;
+    }
+    if (typeof raw.credential === 'string' && raw.credential.length <= 512) {
+      server.credential = raw.credential;
+    }
+    valid.push(server);
+    if (valid.length >= 12) break;
+  }
+  return valid;
+}
+
+export function isValidSdpDescription(
+  desc: unknown,
+  expectedType: 'offer' | 'answer'
+): desc is RTCSessionDescriptionInit {
+  if (!desc || typeof desc !== 'object') return false;
+  const d = desc as { type?: unknown; sdp?: unknown };
+  if (d.type !== expectedType) return false;
+  if (typeof d.sdp !== 'string' || d.sdp.length === 0 || d.sdp.length > MAX_SDP_BYTES) return false;
+  if (d.sdp.includes('\u0000')) return false;
+  return d.sdp.includes('v=0') && d.sdp.includes('m=');
+}
+
+export function isValidIceCandidatePayload(candidate: unknown): candidate is RTCIceCandidateInit {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const c = candidate as { candidate?: unknown };
+  if (
+    typeof c.candidate !== 'string' ||
+    c.candidate.length === 0 ||
+    c.candidate.length > MAX_ICE_CANDIDATE_CHARS ||
+    c.candidate.includes('\u0000')
+  ) {
+    return false;
+  }
+  return c.candidate.startsWith('candidate:');
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { ArrowLeft, Clapperboard, Play, Clock, Check, CheckCircle2, Flame, Film, Tv } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
@@ -447,9 +447,22 @@ function MainApp() {
     ? computeTotalUnreadDmCount(dmConversations, currentUser.uid, dmBlockedUserIds)
     : 0;
 
+  const followedCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ch of Object.values(channels)) {
+      if (ch?.isFollowing) {
+        if (ch.id) ids.add(ch.id);
+        const ownerId = (ch as { ownerId?: string }).ownerId;
+        if (ownerId) ids.add(ownerId);
+      }
+    }
+    return ids;
+  }, [channels]);
+
   const callManager = useCallManager({
     currentUser: dmCurrentParticipant,
     blockedUserIds: dmBlockedUserIds,
+    followedUserIds: followedCallIds,
   });
 
   // Real-time DM subscriptions (conversations, blocks, presence)
@@ -3257,6 +3270,7 @@ function MainApp() {
                           setCurrentPage('reels');
                         }}
                         onStartCall={callManager.startCall}
+                        onToggleFollow={handleToggleFollow}
                         onThreadOpenChange={setDmThreadActive}
                         onRegisterBackHandler={(fn) => {
                           dmBackHandlerRef.current = fn;
@@ -3697,6 +3711,7 @@ function MainApp() {
                 setCurrentPage('reels');
               }}
               onStartCall={callManager.startCall}
+              onToggleFollow={handleToggleFollow}
               onThreadOpenChange={setDmThreadActive}
               onRegisterBackHandler={(fn) => {
                 dmBackHandlerRef.current = fn;

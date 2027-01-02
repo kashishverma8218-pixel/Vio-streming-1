@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_PER_CHAT_PRIVACY,
   DM_LOCAL_NOTE_MAX_LENGTH,
   DM_LOCAL_NOTE_TTL_MS,
   buildDmTimelineItems,
+  canDeleteAllForEveryone,
+  checkDisappearingExpiryCompatibility,
   classifyMicPermissionError,
   clearDmDraft,
   extractSharedLinksFromMessages,
+  filterDmEmojis,
   formatCallCardMeta,
   formatDateSeparator,
   formatExactTimestamp,
   formatRecordingSeconds,
+  formatSelectedMessagesForCopy,
   getDisappearingDurationMs,
   getDmChatTheme,
   getReadableTextColor,
@@ -17,21 +22,37 @@ import {
   isSingleEmojiMessage,
   isValidHexColor,
   loadAllDmDrafts,
+  loadArchivedConversationIds,
+  loadBlockedCallConversationIds,
+  loadCallPrivacySetting,
   loadCustomChatThemeColor,
   loadDisappearingSetting,
   loadDmDraft,
   loadLocalDmNote,
+  loadMessageEditHistory,
+  loadPerChatPrivacy,
+  loadPinnedConversationIds,
   loadPinnedMessageId,
   loadPinnedMessageIds,
+  loadRecentStickers,
   matchesDmInboxFilter,
   mergeStringRecord,
+  recordMessageEditHistory,
+  recordRecentSticker,
+  saveArchivedConversationIds,
+  saveCallPrivacySetting,
   saveCustomChatThemeColor,
   saveDisappearingSetting,
   saveDmDraft,
   saveLocalDmNote,
+  savePerChatPrivacy,
+  savePinnedConversationIds,
   savePinnedMessageId,
   savePinnedMessageIds,
   shouldShowDateSeparator,
+  sortConversationsWithPins,
+  sortConversationsWithPinsAndMode,
+  validateSafeGifUrl,
 } from './dmUiHelpers';
 import { DmMessage } from '../../types/messages';
 import { CallSessionDocument } from '../../types/calls';
@@ -279,5 +300,172 @@ assert.equal(classifyMicPermissionError({ name: 'NotFoundError' }).kind, 'unavai
 assert.equal(classifyMicPermissionError({ name: 'NotReadableError' }).kind, 'busy');
 assert.equal(classifyMicPermissionError({ name: 'TrackStartError' }).kind, 'busy');
 assert.equal(classifyMicPermissionError({ name: 'EmptyAudioError' }).kind, 'empty');
+
+// 16. DM Upgrade 2.0: pinned & archived conversations (dedupe, cap, sort)
+memStore.clear();
+savePinnedConversationIds('u1', ['c1', 'c2', 'c1', 'c3', 'c4', 'c5', 'c6']);
+assert.deepEqual(loadPinnedConversationIds('u1'), ['c1', 'c2', 'c3', 'c4', 'c5']);
+assert.deepEqual(loadPinnedConversationIds('u2'), []);
+
+saveArchivedConversationIds('u1', ['a1', 'a2', 'a1']);
+assert.deepEqual(loadArchivedConversationIds('u1'), ['a1', 'a2']);
+saveArchivedConversationIds('u1', []);
+assert.deepEqual(loadArchivedConversationIds('u1'), []);
+
+const sortedConvs = sortConversationsWithPins(
+  [
+    { id: 'c_new', lastMessageAt: 900 },
+    { id: 'c_pin_old', lastMessageAt: 100 },
+    { id: 'c_mid', lastMessageAt: 500 },
+    { id: 'c_pin_new', lastMessageAt: 400 },
+  ],
+  ['c_pin_old', 'c_pin_new']
+);
+assert.deepEqual(
+  sortedConvs.map((c) => c.id),
+  ['c_pin_new', 'c_pin_old', 'c_new', 'c_mid']
+);
+
+// 17. DM Upgrade 2.0: recent stickers (MRU order, dedupe, max 8)
+memStore.clear();
+for (const s of ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9']) {
+  recordRecentSticker('u1', s);
+}
+recordRecentSticker('u1', 's5');
+const recents = loadRecentStickers('u1');
+assert.equal(recents.length, 8);
+assert.equal(recents[0], 's5');
+assert.equal(recents[1], 's9');
+assert.equal(recents.includes('s1'), false);
+
+// 18. DM Upgrade 2.0: emoji search catalog
+assert.ok(filterDmEmojis('').length >= 20);
+assert.ok(filterDmEmojis('fire').some((e) => e.emoji === '🔥'));
+assert.ok(filterDmEmojis('love').some((e) => e.emoji === '❤️'));
+assert.equal(filterDmEmojis('zzzz_no_match').length, 0);
+
+// 19. DM Upgrade 2.0: safe GIF URL validation
+assert.equal(validateSafeGifUrl('https://media.giphy.com/media/abc/giphy.gif').ok, true);
+assert.equal(validateSafeGifUrl('https://example.com/reaction.gif').ok, true);
+assert.equal(validateSafeGifUrl('http://example.com/reaction.gif').ok, false);
+assert.equal(validateSafeGifUrl('javascript:alert(1)').ok, false);
+assert.equal(validateSafeGifUrl('data:image/gif;base64,R0lGODlh').ok, false);
+assert.equal(validateSafeGifUrl('https://example.com/not-a-gif.png').ok, false);
+assert.equal(validateSafeGifUrl('https://example.com/has space.gif').ok, false);
+
+// 20. DM Upgrade 2.0: bulk delete-for-everyone guard & copy formatter
+assert.equal(
+  canDeleteAllForEveryone([baseMsg({ id: '1', senderId: 'a' }), baseMsg({ id: '2', senderId: 'a' })], 'a'),
+  true
+);
+assert.equal(
+  canDeleteAllForEveryone([baseMsg({ id: '1', senderId: 'a' }), baseMsg({ id: '2', senderId: 'b' })], 'a'),
+  false
+);
+assert.equal(
+  canDeleteAllForEveryone([baseMsg({ id: '1', senderId: 'a', unsent: true })], 'a'),
+  false
+);
+assert.equal(
+  canDeleteAllForEveryone([baseMsg({ id: '1', senderId: 'a', localStatus: 'sending' })], 'a'),
+  false
+);
+assert.equal(canDeleteAllForEveryone([], 'a'), false);
+
+const copied = formatSelectedMessagesForCopy(
+  [
+    baseMsg({ id: '2', senderId: 'b', text: 'Hey there', createdAt: 200 }),
+    baseMsg({ id: '1', senderId: 'a', type: 'audio', text: '', createdAt: 100 }),
+    baseMsg({ id: '3', senderId: 'a', text: 'hidden', unsent: true, createdAt: 300 }),
+  ],
+  'a',
+  'Bob'
+);
+assert.equal(copied, 'You: [Voice message]\nBob: Hey there');
+
+// 21. DM Upgrade 3.0: inbox sorting modes (recent / unread / name) with pins first
+const sortItems: Array<{
+  id: string;
+  lastMessageAt: number;
+  unreadCounts: Record<string, number>;
+  participantIds: string[];
+  participantProfiles: Record<string, { name?: string }>;
+}> = [
+  {
+    id: 'c_z',
+    lastMessageAt: 900,
+    unreadCounts: { me: 0 },
+    participantIds: ['me', 'z'],
+    participantProfiles: { z: { name: 'Zara' } },
+  },
+  {
+    id: 'c_a',
+    lastMessageAt: 300,
+    unreadCounts: { me: 2 },
+    participantIds: ['me', 'a'],
+    participantProfiles: { a: { name: 'Aman' } },
+  },
+  {
+    id: 'c_pin',
+    lastMessageAt: 100,
+    unreadCounts: { me: 0 },
+    participantIds: ['me', 'p'],
+    participantProfiles: { p: { name: 'Priya' } },
+  },
+];
+assert.deepEqual(
+  sortConversationsWithPinsAndMode(sortItems, ['c_pin'], 'recent', 'me').map((c) => c.id),
+  ['c_pin', 'c_z', 'c_a']
+);
+assert.deepEqual(
+  sortConversationsWithPinsAndMode(sortItems, ['c_pin'], 'unread', 'me').map((c) => c.id),
+  ['c_pin', 'c_a', 'c_z']
+);
+assert.deepEqual(
+  sortConversationsWithPinsAndMode(sortItems, ['c_pin'], 'name', 'me').map((c) => c.id),
+  ['c_pin', 'c_a', 'c_z']
+);
+
+// 22. DM Upgrade 3.0: per-chat privacy & global call privacy
+memStore.clear();
+assert.deepEqual(loadPerChatPrivacy('u1', 'dm_1'), DEFAULT_PER_CHAT_PRIVACY);
+savePerChatPrivacy('u1', 'dm_1', {
+  hideReadReceipts: true,
+  hideTyping: true,
+  allowCalls: false,
+});
+assert.deepEqual(loadPerChatPrivacy('u1', 'dm_1'), {
+  hideReadReceipts: true,
+  hideTyping: true,
+  allowCalls: false,
+});
+// Verify reverting to default removes override
+savePerChatPrivacy('u1', 'dm_1', DEFAULT_PER_CHAT_PRIVACY);
+assert.deepEqual(loadPerChatPrivacy('u1', 'dm_1'), DEFAULT_PER_CHAT_PRIVACY);
+assert.equal(loadCallPrivacySetting('u1'), 'everyone');
+saveCallPrivacySetting('u1', 'following');
+assert.equal(loadCallPrivacySetting('u1'), 'following');
+saveCallPrivacySetting('u1', 'none');
+assert.equal(loadCallPrivacySetting('u1'), 'none');
+
+// 23. DM Upgrade 3.0: device-local message edit history (bounded to 10)
+memStore.clear();
+for (let i = 1; i <= 12; i += 1) {
+  recordMessageEditHistory('u1', 'dm_1', 'm1', `v${i}`, 1000 + i);
+}
+const hist = loadMessageEditHistory('u1', 'dm_1', 'm1');
+assert.equal(hist.length, 10);
+assert.equal(hist[0].text, 'v3');
+assert.equal(hist[9].text, 'v12');
+assert.equal(recordMessageEditHistory('u1', 'dm_1', 'm2', '   ', 2000).length, 0);
+
+// 24. DM Upgrade 3.0: disappearing-message expiry rule compatibility
+assert.equal(checkDisappearingExpiryCompatibility('off').serverCompatible, true);
+assert.equal(checkDisappearingExpiryCompatibility('24h').serverCompatible, true);
+assert.equal(checkDisappearingExpiryCompatibility('7d').serverCompatible, true);
+assert.equal(checkDisappearingExpiryCompatibility('30d').serverCompatible, false);
+
+// 25. loadBlockedCallConversationIds returns empty safely when storage.key isn't shimmed
+assert.ok(loadBlockedCallConversationIds('u1') instanceof Set);
 
 console.log('dmUiHelpers.test.ts: ALL PASSED');

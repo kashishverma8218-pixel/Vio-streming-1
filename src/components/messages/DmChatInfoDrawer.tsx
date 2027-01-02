@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   Flag,
+  Image as ImageIcon,
   Palette,
   Phone,
   Pin,
@@ -18,7 +19,9 @@ import {
   SlidersHorizontal,
   Trash2,
   User as UserIcon,
+  UserCheck,
   UserMinus,
+  UserPlus,
   Users,
   Video,
   X,
@@ -29,10 +32,14 @@ import { DEFAULT_AVATAR_URL } from '../../utils/defaultAssets';
 import { formatMessagePreview } from '../../services/dmHelpers';
 import {
   DM_CHAT_THEMES,
+  DM_CHAT_WALLPAPERS,
   DM_CUSTOM_THEME_SWATCHES,
   DM_DISAPPEARING_OPTIONS,
+  DEFAULT_PER_CHAT_PRIVACY,
   DisappearingMode,
   DmChatThemeId,
+  DmChatWallpaperId,
+  DmPerChatPrivacy,
   getDmChatTheme,
   getReadableTextColor,
   isValidHexColor,
@@ -51,7 +58,11 @@ interface DmChatInfoDrawerProps {
   canCall: boolean;
   themeId: DmChatThemeId;
   customThemeColor?: string;
+  wallpaperId?: DmChatWallpaperId;
+  onSelectWallpaper?: (wallpaperId: DmChatWallpaperId) => void;
   disappearingMode: DisappearingMode;
+  perChatPrivacy?: DmPerChatPrivacy;
+  onChangePerChatPrivacy?: (next: DmPerChatPrivacy) => void;
   messages: DmMessage[];
   pinnedMessages?: DmMessage[];
   onSelectTheme: (themeId: DmChatThemeId, customColor?: string) => void;
@@ -59,6 +70,8 @@ interface DmChatInfoDrawerProps {
   onJumpToMessage?: (messageId: string) => void;
   onUnpinMessage?: (messageId: string) => void;
   onViewProfile: () => void;
+  isFollowing?: boolean;
+  onToggleFollow?: () => void;
   onStartSearch: () => void;
   onToggleMute: () => void;
   onOpenPrivacyControls: () => void;
@@ -85,7 +98,11 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   canCall,
   themeId,
   customThemeColor = '#155EEF',
+  wallpaperId = 'none',
+  onSelectWallpaper,
   disappearingMode,
+  perChatPrivacy = DEFAULT_PER_CHAT_PRIVACY,
+  onChangePerChatPrivacy,
   messages,
   pinnedMessages = [],
   onSelectTheme,
@@ -93,6 +110,8 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   onJumpToMessage,
   onUnpinMessage,
   onViewProfile,
+  isFollowing = false,
+  onToggleFollow,
   onStartSearch,
   onToggleMute,
   onOpenPrivacyControls,
@@ -111,8 +130,10 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
   const [previewCustomHex, setPreviewCustomHex] = useState<string>(customThemeColor);
   const [hexInput, setHexInput] = useState<string>(customThemeColor);
   const [showDisappearing, setShowDisappearing] = useState(false);
+  const [showPerChatPrivacy, setShowPerChatPrivacy] = useState(false);
   const [pendingDisappearing, setPendingDisappearing] = useState<'24h' | '7d' | '30d' | null>(null);
   const [showGroupNotice, setShowGroupNotice] = useState(false);
+  const sharedMediaSectionRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setPreviewThemeId(themeId);
@@ -209,10 +230,36 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                   {peerStatusText}
                 </p>
               ) : null}
+
+              {onToggleFollow && !isBlocked && (
+                <div className="pt-2.5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={onToggleFollow}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      isFollowing
+                        ? 'bg-[var(--surface)] border border-[var(--border-subtle)] text-[var(--ink)] hover:bg-[var(--card-hover)]'
+                        : 'bg-[#155EEF] hover:bg-[#1049C6] text-white'
+                    }`}
+                  >
+                    {isFollowing ? (
+                      <>
+                        <UserCheck className="h-3.5 w-3.5" />
+                        <span>Following</span>
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="h-3.5 w-3.5" />
+                        <span>Follow</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Quick Actions row */}
-            <div className="grid grid-cols-4 gap-1 w-full max-w-xs mt-5">
+            <div className="grid grid-cols-5 gap-1 w-full max-w-sm mt-5">
               <button
                 type="button"
                 disabled={!participant.channelId}
@@ -226,6 +273,19 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                   <UserIcon className="h-[18px] w-[18px]" />
                 </span>
                 <span className="text-[11px] font-medium text-[var(--ink)]">Profile</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sharedMediaSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-xl py-2 hover:bg-[var(--card-hover)] transition-colors cursor-pointer"
+              >
+                <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--ink)]">
+                  <ImageIcon className="h-[18px] w-[18px]" />
+                </span>
+                <span className="text-[11px] font-medium text-[var(--ink)]">Media</span>
               </button>
 
               <button
@@ -515,6 +575,39 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Lightweight CSS-only Chat Wallpaper Picker (device-local, zero storage cost) */}
+                  {onSelectWallpaper && (
+                    <div className="pt-3 mt-2 border-t border-[var(--border-subtle)]/70 space-y-2">
+                      <span className="text-[11px] font-semibold text-[var(--ink)]">
+                        Chat wallpaper (this device)
+                      </span>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {DM_CHAT_WALLPAPERS.map((wp) => {
+                          const active = wallpaperId === wp.id;
+                          return (
+                            <button
+                              key={wp.id}
+                              type="button"
+                              onClick={() => onSelectWallpaper(wp.id)}
+                              className={`flex flex-col items-center gap-1 rounded-xl p-1.5 border transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-[#155EEF] bg-[#155EEF]/10'
+                                  : 'border-[var(--border-subtle)] hover:bg-[var(--card-hover)]'
+                              }`}
+                            >
+                              <span
+                                className={`h-7 w-full rounded-lg border border-[var(--border-subtle)]/60 ${wp.previewClass}`}
+                              />
+                              <span className="text-[10px] font-medium text-[var(--ink)] truncate max-w-full">
+                                {wp.name.replace('VIO ', '').replace('Subtle ', '').replace('Soft ', '').replace('Deep ', '')}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -617,6 +710,103 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
               )}
             </div>
 
+            {/* Per-Chat Privacy (device-local overrides) */}
+            {onChangePerChatPrivacy && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowPerChatPrivacy((v) => !v)}
+                  className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--card-hover)]/60 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--surface)] text-[#713BFF] dark:text-[#00CFE8]">
+                      <Shield className="h-4 w-4" />
+                    </span>
+                    <div className="text-left min-w-0">
+                      <div className="text-[14px] font-semibold text-[var(--ink)]">
+                        This chat&apos;s privacy
+                      </div>
+                      <div className="text-xs text-[var(--ink-medium)] truncate">
+                        {[
+                          perChatPrivacy.hideReadReceipts ? 'Read receipts off' : null,
+                          perChatPrivacy.hideTyping ? 'Typing hidden' : null,
+                          !perChatPrivacy.allowCalls ? 'Calls silenced' : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Using account defaults'}
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight
+                    className={`h-4 w-4 text-[var(--ink-medium)] transition-transform ${
+                      showPerChatPrivacy ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+                {showPerChatPrivacy && (
+                  <div className="px-4 pb-4 pt-1 space-y-2">
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 divide-y divide-[var(--border-subtle)]/70">
+                      {(
+                        [
+                          {
+                            key: 'hideReadReceipts' as const,
+                            label: 'Hide read receipts',
+                            hint: 'Do not send Seen updates in this chat',
+                            checked: perChatPrivacy.hideReadReceipts,
+                          },
+                          {
+                            key: 'hideTyping' as const,
+                            label: 'Hide typing indicator',
+                            hint: 'Keep typing status private in this chat',
+                            checked: perChatPrivacy.hideTyping,
+                          },
+                          {
+                            key: 'allowCalls' as const,
+                            label: 'Allow incoming calls',
+                            hint: 'Silence calls from this conversation on this device',
+                            checked: perChatPrivacy.allowCalls,
+                          },
+                        ] as const
+                      ).map((row) => (
+                        <button
+                          key={row.key}
+                          type="button"
+                          role="switch"
+                          aria-checked={row.checked}
+                          onClick={() =>
+                            onChangePerChatPrivacy({
+                              ...perChatPrivacy,
+                              [row.key]: !row.checked,
+                            })
+                          }
+                          className="w-full min-h-[44px] flex items-center justify-between gap-3 py-2.5 text-left cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-[var(--ink)]">{row.label}</div>
+                            <div className="text-[10px] text-[var(--ink-medium)]">{row.hint}</div>
+                          </div>
+                          <span
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                              row.checked ? 'bg-[#155EEF]' : 'bg-[var(--ink-faint)]'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                row.checked ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[10px] text-[var(--ink-medium)] px-0.5">
+                      Saved on this device for this conversation.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Chat Controls */}
             <button
               type="button"
@@ -632,7 +822,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
                     Privacy &amp; safety controls
                   </div>
                   <div className="text-xs text-[var(--ink-medium)]">
-                    Activity status, read receipts, requests
+                    Activity status, read receipts, requests, calls
                   </div>
                 </div>
               </div>
@@ -730,7 +920,7 @@ export const DmChatInfoDrawer: React.FC<DmChatInfoDrawerProps> = ({
           )}
 
           {/* Shared Media */}
-          <div className="px-4 py-5 space-y-3">
+          <div ref={sharedMediaSectionRef} className="px-4 py-5 space-y-3 scroll-mt-4">
             <h3 className="text-xs font-bold text-[var(--ink-medium)]">
               Shared media
             </h3>

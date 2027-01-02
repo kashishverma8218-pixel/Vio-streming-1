@@ -18,6 +18,7 @@ import {
   fetchIceServers,
   generateCallId,
   getCallErrorMessage,
+  isCallerFollowedByUser,
   isTerminalCallStatus,
   shouldSurfaceIncomingCall,
   subscribeCallDoc,
@@ -26,12 +27,17 @@ import {
   updateCallStatusDoc,
   WebRtcCallController,
 } from '../services/callService';
+import { fetchUserFollowing } from '../services/firebaseDatabaseService';
 import {
   playVioSound,
   setCallActiveForSounds,
   startIncomingCallRingtone,
   stopIncomingCallRingtone,
 } from '../services/vioSoundService';
+import {
+  loadBlockedCallConversationIds,
+  loadCallPrivacySetting,
+} from '../components/messages/dmUiHelpers';
 
 export interface ActiveCallSnapshot {
   callId: string;
@@ -58,9 +64,14 @@ export interface ActiveCallSnapshot {
 interface UseCallManagerParams {
   currentUser: DmParticipantProfile | null;
   blockedUserIds: Set<string>;
+  followedUserIds?: Set<string>;
 }
 
-export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerParams) {
+export function useCallManager({
+  currentUser,
+  blockedUserIds,
+  followedUserIds,
+}: UseCallManagerParams) {
   const [activeCall, setActiveCall] = useState<ActiveCallSnapshot | null>(null);
   const [callNotice, setCallNotice] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
   const [remoteEffectEvent, setRemoteEffectEvent] = useState<CallEffectEvent | null>(null);
@@ -75,12 +86,42 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
   const durationTimerRef = useRef<number | null>(null);
   const startedAtRef = useRef<number | null>(null);
   const incomingDocRef = useRef<CallSessionDocument | null>(null);
+  const acceptingCallIdRef = useRef<string | null>(null);
   const blockedIdsRef = useRef<Set<string>>(blockedUserIds);
+  const fetchedFollowingIdsRef = useRef<Set<string>>(new Set());
+  const propFollowingIdsRef = useRef<Set<string>>(followedUserIds ?? new Set());
   const handledBusyCallIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     blockedIdsRef.current = blockedUserIds;
   }, [blockedUserIds]);
+
+  useEffect(() => {
+    propFollowingIdsRef.current = followedUserIds ?? new Set();
+  }, [followedUserIds]);
+
+  useEffect(() => {
+    const uid = currentUser?.uid;
+    if (!uid) {
+      fetchedFollowingIdsRef.current = new Set();
+      return;
+    }
+    let cancelled = false;
+    fetchUserFollowing(uid)
+      .then((followingSet) => {
+        if (!cancelled) {
+          fetchedFollowingIdsRef.current = followingSet;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          fetchedFollowingIdsRef.current = new Set();
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid]);
 
   const showNotice = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setCallNotice({ text, tone });
@@ -111,6 +152,7 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
 
   const cleanupTransport = useCallback(() => {
     clearTimers();
+    acceptingCallIdRef.current = null;
     if (callDocUnsubRef.current) {
       callDocUnsubRef.current();
       callDocUnsubRef.current = null;
@@ -185,12 +227,20 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
     const unsub = subscribeIncomingCalls(
       uid,
       (incomingList) => {
+        const callPrivacy = loadCallPrivacySetting(uid);
+        const mutedCallConvs = loadBlockedCallConversationIds(uid);
+        const effectiveFollowing = new Set<string>(fetchedFollowingIdsRef.current);
+        propFollowingIdsRef.current.forEach((id) => effectiveFollowing.add(id));
         for (const call of incomingList) {
+          const isCallerFollowed = isCallerFollowedByUser(call, effectiveFollowing);
           const decision = shouldSurfaceIncomingCall({
             call,
             currentUserId: uid,
             activeCallId: activeCallIdRef.current,
             blockedUserIds: blockedIdsRef.current,
+            callPrivacySetting: callPrivacy,
+            isCallerFollowed,
+            isConversationCallMuted: mutedCallConvs.has(call.conversationId),
           });
           if (decision === 'busy' && !handledBusyCallIdsRef.current.has(call.id)) {
             handledBusyCallIdsRef.current.add(call.id);
@@ -483,10 +533,12 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
   const acceptIncomingCall = useCallback(async () => {
     const incoming = incomingDocRef.current;
     if (!incoming || activeCallIdRef.current !== incoming.id) return;
+    if (acceptingCallIdRef.current === incoming.id) return;
     if (incoming.status !== 'ringing') {
       finishCallUi(mapTerminalLabel(incoming.endReason, incoming.status));
       return;
     }
+    acceptingCallIdRef.current = incoming.id;
     stopIncomingCallRingtone();
     if (ringTimeoutRef.current !== null) {
       window.clearTimeout(ringTimeoutRef.current);
@@ -556,6 +608,10 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
           }
         },
       });
+      if (controllerRef.current) {
+        controllerRef.current.dispose();
+        controllerRef.current = null;
+      }
       controllerRef.current = controller;
 
       await controller.init(incoming.mode, iceConfig.iceServers);
@@ -603,6 +659,10 @@ export function useCallManager({ currentUser, blockedUserIds }: UseCallManagerPa
       }
       finishCallUi('Unable to join call', message);
       showNotice(message, 'error');
+    } finally {
+      if (acceptingCallIdRef.current === incoming.id) {
+        acceptingCallIdRef.current = null;
+      }
     }
   }, [finishCallUi, showNotice, startDurationTimer]);
 

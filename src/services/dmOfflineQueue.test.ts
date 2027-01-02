@@ -7,10 +7,13 @@ import {
   loadDmConversationsCache,
   loadDmMessagesCache,
   loadDmOutbox,
+  MAX_OUTBOX_AUTO_ATTEMPTS,
   mergeCachedAndQueuedMessages,
+  recoverStuckSendingOutboxItems,
   removeDmOutboxItem,
   saveDmConversationsCache,
   saveDmMessagesCache,
+  shouldRetryOutboxItem,
   updateDmOutboxStatus,
   QueuedDmMessage,
 } from './dmOfflineQueue';
@@ -169,5 +172,19 @@ assert.equal(loadDmConversationsCache('u1', { storage }).length, 0);
 assert.equal(loadDmMessagesCache('u1', 'dm_u1_u2', { storage }).length, 0);
 assert.equal(loadDmOutbox('u1', { storage }).length, 0);
 assert.equal(loadDmConversationsCache('u2', { storage }).length, 1, 'other user cache must remain intact');
+
+// 9. Recover orphaned sending items after app reload/crash & enforce retry cap
+enqueueDmOutbox('u3', { ...q1, senderId: 'u3', clientId: 'stuck_1', status: 'sending', attempts: 1 }, { storage });
+enqueueDmOutbox('u3', { ...q1, senderId: 'u3', clientId: 'exhausted_1', status: 'queued', attempts: MAX_OUTBOX_AUTO_ATTEMPTS }, { storage });
+enqueueDmOutbox('u3', { ...q1, senderId: 'u3', clientId: 'failed_1', status: 'failed', attempts: 1 }, { storage });
+const recovered = recoverStuckSendingOutboxItems('u3', { storage });
+assert.equal(recovered.recoveredCount, 1);
+const stuckAfter = recovered.items.find((i) => i.clientId === 'stuck_1')!;
+const exhaustedAfter = recovered.items.find((i) => i.clientId === 'exhausted_1')!;
+const failedAfter = recovered.items.find((i) => i.clientId === 'failed_1')!;
+assert.equal(stuckAfter.status, 'queued');
+assert.equal(shouldRetryOutboxItem(stuckAfter), true);
+assert.equal(shouldRetryOutboxItem(exhaustedAfter), false, 'must stop auto-retrying after max attempts');
+assert.equal(shouldRetryOutboxItem(failedAfter), false, 'must not auto-retry permanently failed items');
 
 console.log('dmOfflineQueue tests passed');

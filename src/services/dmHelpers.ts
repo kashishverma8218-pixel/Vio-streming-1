@@ -662,4 +662,139 @@ export function classifyDmStorageError(error: unknown, kind: 'media' | 'audio' |
   return classifyDmStorageErrorDetail(error, kind).message;
 }
 
+export interface LiveChannelDirectoryEntry {
+  id: string;
+  ownerId?: string;
+  name?: string;
+  handle?: string;
+  avatar?: string;
+  verified?: boolean;
+}
+
+/**
+ * Resolves the other DM participant using the live `channels` map while strictly
+ * enforcing owner-ID isolation so one user's avatar can never bleed into another chat.
+ * Accepts only safe HTTPS avatar URLs (blocks javascript:/data:/http:).
+ */
+export function resolveLiveParticipantProfile(
+  conv: DmConversation,
+  currentUserId: string,
+  channels?: Record<string, LiveChannelDirectoryEntry> | null
+): DmParticipantProfile | null {
+  const base = getParticipantOtherThan(conv, currentUserId);
+  if (!base) return null;
+
+  const sanitizeAvatar = (raw?: string | null): string =>
+    raw && isSafeMediaUrl(raw, false) ? raw.trim() : '';
+
+  let matchedChannel: LiveChannelDirectoryEntry | null = null;
+  if (channels && typeof channels === 'object') {
+    // 1. Exact channelId match ONLY when ownerId is missing or explicitly equals base.uid
+    if (base.channelId) {
+      const byId = channels[base.channelId];
+      if (byId && (!byId.ownerId || byId.ownerId === base.uid)) {
+        matchedChannel = byId;
+      }
+    }
+    // 2. Deterministic legacy channel key `channel-${uid}` if owner matches
+    if (!matchedChannel) {
+      const legacy = channels[`channel-${base.uid}`];
+      if (legacy && (!legacy.ownerId || legacy.ownerId === base.uid)) {
+        matchedChannel = legacy;
+      }
+    }
+    // 3. Scan strictly for ownerId === base.uid
+    if (!matchedChannel) {
+      for (const ch of Object.values(channels)) {
+        if (ch && ch.ownerId === base.uid) {
+          matchedChannel = ch;
+          break;
+        }
+      }
+    }
+  }
+
+  const liveAvatar = sanitizeAvatar(matchedChannel?.avatar);
+  const fallbackAvatar = sanitizeAvatar(base.avatar);
+
+  return {
+    uid: base.uid,
+    channelId: matchedChannel?.id || base.channelId,
+    name: matchedChannel?.name?.trim() || base.name,
+    handle: matchedChannel?.handle?.trim() || base.handle,
+    avatar: liveAvatar || fallbackAvatar,
+    verified:
+      matchedChannel?.verified !== undefined ? Boolean(matchedChannel.verified) : base.verified,
+  };
+}
+
+export interface DmSafeLinkPreview {
+  href: string;
+  hostname: string;
+  displayPath: string;
+  isVioLink: boolean;
+}
+
+const DM_URL_MATCH_RE = /https:\/\/[^\s<>()"'\\]+/gi;
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts up to 2 safe HTTPS link previews from DM message text without any
+ * server fetch (zero SSRF risk, zero paid APIs). Blocks credentials-in-URL
+ * phishing tricks, non-HTTPS schemes, and loopback/private/link-local hosts.
+ */
+export function extractSafeLinksFromText(text: string, maxLinks = 2): DmSafeLinkPreview[] {
+  if (!text || typeof text !== 'string') return [];
+  const matches = text.match(DM_URL_MATCH_RE);
+  if (!matches) return [];
+
+  const seen = new Set<string>();
+  const results: DmSafeLinkPreview[] = [];
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?)\]]+$/, '');
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== 'https:') continue;
+      if (parsed.username || parsed.password) continue;
+      if (isPrivateOrLoopbackHost(parsed.hostname)) continue;
+      const href = parsed.toString();
+      if (seen.has(href)) continue;
+      seen.add(href);
+
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const rawPath = `${parsed.pathname}${parsed.search}`;
+      const displayPath =
+        rawPath && rawPath !== '/' ? rawPath.slice(0, 64) + (rawPath.length > 64 ? '…' : '') : '';
+      const isVioLink =
+        host === 'viostreaming.app' ||
+        host.endsWith('.viostreaming.app') ||
+        host.includes('viostreaming');
+
+      results.push({ href, hostname: host, displayPath, isVioLink });
+      if (results.length >= maxLinks) break;
+    } catch {
+      // skip malformed URLs
+    }
+  }
+  return results;
+}
+
 

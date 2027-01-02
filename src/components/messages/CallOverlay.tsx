@@ -781,6 +781,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             )}
             <span>{isVideo ? 'VIO Video' : 'VIO Audio'}</span>
           </div>
+          {!isConnected && !isEnded && (
+            <span className="rounded-full bg-white/10 border border-white/15 px-2.5 py-1 text-[10px] font-semibold text-white/85 backdrop-blur-md">
+              {call.phase === 'reconnecting'
+                ? 'Reconnecting'
+                : call.phase === 'connecting'
+                ? 'Connecting'
+                : call.phase === 'incoming'
+                ? 'Incoming'
+                : 'Ringing'}
+            </span>
+          )}
           {isConnected && (
             <span className="rounded-full bg-emerald-500/20 border border-emerald-400/30 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 tabular-nums">
               {formatCallDuration(call.durationSeconds)}
@@ -864,8 +875,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <div className="relative mb-6">
             {(isIncoming || call.phase === 'outgoing' || call.phase === 'connecting') && (
               <>
-                <span className="absolute -inset-4 rounded-full bg-gradient-to-tr from-[#155EEF]/40 via-[#713BFF]/40 to-[#00CFE8]/40 animate-ping" />
-                <span className="absolute -inset-2 rounded-full border border-[#00CFE8]/50 animate-pulse" />
+                <span className="absolute -inset-4 rounded-full bg-gradient-to-tr from-[#155EEF]/40 via-[#713BFF]/40 to-[#00CFE8]/40 motion-safe:animate-ping" />
+                <span className="absolute -inset-2 rounded-full border border-[#00CFE8]/50 motion-safe:animate-pulse" />
               </>
             )}
             {call.peer.avatar && !peerAvatarFailed ? (

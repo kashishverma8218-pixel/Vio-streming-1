@@ -6,12 +6,14 @@ import {
   Eye,
   Lock,
   MessageSquare,
+  Phone,
   Shield,
   UserMinus,
   Users,
   X,
 } from 'lucide-react';
 import { DmMessageRequestSetting, DmPresenceSettings } from '../../types/messages';
+import { DmCallPrivacySetting } from './dmUiHelpers';
 
 export interface DmPrivacyUserSummary {
   uid: string;
@@ -26,6 +28,8 @@ interface DmPrivacyModalProps {
   restrictedCount: number;
   blockedUsers?: DmPrivacyUserSummary[];
   restrictedUsers?: DmPrivacyUserSummary[];
+  callPrivacy?: DmCallPrivacySetting;
+  onChangeCallPrivacy?: (next: DmCallPrivacySetting) => void;
   onUnblockUser?: (uid: string) => void;
   onUnrestrictUser?: (uid: string) => void;
   saving: boolean;
@@ -90,6 +94,8 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
   restrictedCount,
   blockedUsers = [],
   restrictedUsers = [],
+  callPrivacy = 'everyone',
+  onChangeCallPrivacy,
   onUnblockUser,
   onUnrestrictUser,
   saving,
@@ -231,6 +237,40 @@ export const DmPrivacyModal: React.FC<DmPrivacyModalProps> = ({
                   Saved to your account now. Group chats are coming soon and will honor this preference.
                 </p>
               </div>
+              {onChangeCallPrivacy && (
+                <div className="border-t border-[var(--border-subtle)] pt-3 space-y-2">
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-[var(--ink)]">
+                    <Phone className="h-3.5 w-3.5 text-[var(--ink-medium)]" />
+                    Who can call me
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {AUDIENCE_OPTIONS.map((opt) => {
+                      const active = callPrivacy === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => onChangeCallPrivacy(opt.value)}
+                          className={`min-h-[40px] rounded-xl border px-2 py-2 text-center transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00CFE8]/50 ${
+                            active
+                              ? 'border-[#00CFE8] bg-[#00CFE8]/12 text-[#155EEF] dark:text-[#00CFE8] font-bold'
+                              : 'border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--ink-medium)] hover:text-[var(--ink)] font-medium'
+                          }`}
+                        >
+                          <div className="text-xs">{opt.label}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-[var(--ink-medium)]">
+                    {callPrivacy === 'none'
+                      ? 'Incoming voice and video calls are silenced on this device.'
+                      : callPrivacy === 'following'
+                      ? 'Checks your real Follow list on this device before ringing. Full server-side call blocking requires a future Firestore rules update.'
+                      : 'Anyone allowed to message you can call you.'}
+                  </p>
+                </div>
+              )}
             </div>
           </section>
 

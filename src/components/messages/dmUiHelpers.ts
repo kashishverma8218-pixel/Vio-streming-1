@@ -863,3 +863,591 @@ export function classifyMicPermissionError(
   };
 }
 
+// ============================================================
+// DM Upgrade 2.0 Pure Helpers
+// ============================================================
+
+export const DM_MAX_PINNED_CONVERSATIONS = 5;
+export const DM_MAX_RECENT_STICKERS = 8;
+
+const PINNED_CONVS_STORAGE_PREFIX = 'vio_dm_pinned_convs_';
+const ARCHIVED_CONVS_STORAGE_PREFIX = 'vio_dm_archived_convs_';
+const RECENT_STICKERS_STORAGE_PREFIX = 'vio_dm_recent_stickers_';
+
+function loadStringIdList(key: string, maxLen: number): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return Array.from(
+        new Set(parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))
+      ).slice(0, maxLen);
+    }
+  } catch {
+    // ignore malformed storage value
+  }
+  return [];
+}
+
+function saveStringIdList(key: string, ids: string[], maxLen: number): string[] {
+  const deduped = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean))).slice(0, maxLen);
+  try {
+    if (deduped.length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(deduped));
+    }
+  } catch {
+    // storage unavailable
+  }
+  return deduped;
+}
+
+export function loadPinnedConversationIds(ownerUid: string): string[] {
+  if (!ownerUid) return [];
+  return loadStringIdList(`${PINNED_CONVS_STORAGE_PREFIX}${ownerUid}`, DM_MAX_PINNED_CONVERSATIONS);
+}
+
+export function savePinnedConversationIds(ownerUid: string, ids: string[]): string[] {
+  if (!ownerUid) return [];
+  return saveStringIdList(
+    `${PINNED_CONVS_STORAGE_PREFIX}${ownerUid}`,
+    ids,
+    DM_MAX_PINNED_CONVERSATIONS
+  );
+}
+
+export function loadArchivedConversationIds(ownerUid: string): string[] {
+  if (!ownerUid) return [];
+  return loadStringIdList(`${ARCHIVED_CONVS_STORAGE_PREFIX}${ownerUid}`, 200);
+}
+
+export function saveArchivedConversationIds(ownerUid: string, ids: string[]): string[] {
+  if (!ownerUid) return [];
+  return saveStringIdList(`${ARCHIVED_CONVS_STORAGE_PREFIX}${ownerUid}`, ids, 200);
+}
+
+export function sortConversationsWithPins<T extends { id: string; lastMessageAt?: number }>(
+  conversations: T[],
+  pinnedIds: string[]
+): T[] {
+  const pinOrder = new Map<string, number>();
+  pinnedIds.forEach((id, idx) => pinOrder.set(id, idx));
+  return [...conversations].sort((a, b) => {
+    const aPin = pinOrder.has(a.id);
+    const bPin = pinOrder.has(b.id);
+    if (aPin && !bPin) return -1;
+    if (!aPin && bPin) return 1;
+    if (aPin && bPin) {
+      const aDiff = (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+      if (aDiff !== 0) return aDiff;
+      return (pinOrder.get(a.id) ?? 0) - (pinOrder.get(b.id) ?? 0);
+    }
+    return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+  });
+}
+
+export function loadRecentStickers(ownerUid: string): string[] {
+  if (!ownerUid) return [];
+  return loadStringIdList(
+    `${RECENT_STICKERS_STORAGE_PREFIX}${ownerUid}`,
+    DM_MAX_RECENT_STICKERS
+  );
+}
+
+export function recordRecentSticker(ownerUid: string, sticker: string): string[] {
+  if (!ownerUid || !sticker.trim()) return [];
+  const current = loadRecentStickers(ownerUid).filter((s) => s !== sticker);
+  return saveStringIdList(
+    `${RECENT_STICKERS_STORAGE_PREFIX}${ownerUid}`,
+    [sticker, ...current],
+    DM_MAX_RECENT_STICKERS
+  );
+}
+
+export interface EmojiCatalogItem {
+  emoji: string;
+  keywords: string;
+}
+
+export const DM_EMOJI_CATALOG: readonly EmojiCatalogItem[] = [
+  { emoji: '😀', keywords: 'smile happy grin face' },
+  { emoji: '😂', keywords: 'laugh lol funny tears joy' },
+  { emoji: '🤣', keywords: 'rofl laugh hilarious funny' },
+  { emoji: '😊', keywords: 'blush smile warm happy' },
+  { emoji: '😍', keywords: 'love heart eyes crush' },
+  { emoji: '🥰', keywords: 'love hearts smiling affectionate' },
+  { emoji: '😘', keywords: 'kiss love heart' },
+  { emoji: '😎', keywords: 'cool sunglasses chill' },
+  { emoji: '🤩', keywords: 'star excited wow amazing' },
+  { emoji: '🥳', keywords: 'party celebrate birthday congrats' },
+  { emoji: '🤔', keywords: 'think hmm question' },
+  { emoji: '😮', keywords: 'wow surprised omg shocked' },
+  { emoji: '😢', keywords: 'sad cry tear' },
+  { emoji: '😭', keywords: 'sob cry sad' },
+  { emoji: '😡', keywords: 'angry mad upset' },
+  { emoji: '👍', keywords: 'thumbs up yes ok good like' },
+  { emoji: '👎', keywords: 'thumbs down no bad dislike' },
+  { emoji: '👏', keywords: 'clap applause congrats' },
+  { emoji: '🙌', keywords: 'hands celebrate praise yay' },
+  { emoji: '🙏', keywords: 'please thanks pray namaste' },
+  { emoji: '❤️', keywords: 'heart love red' },
+  { emoji: '💜', keywords: 'purple heart vio love' },
+  { emoji: '💙', keywords: 'blue heart vio love' },
+  { emoji: '🔥', keywords: 'fire hot lit trending' },
+  { emoji: '✨', keywords: 'sparkles shine magic new' },
+  { emoji: '💯', keywords: 'hundred perfect agree real' },
+  { emoji: '🎉', keywords: 'party confetti celebration' },
+  { emoji: '🎬', keywords: 'video movie film cinema vio' },
+  { emoji: '🎵', keywords: 'music song audio note' },
+  { emoji: '🚀', keywords: 'rocket launch fast go' },
+  { emoji: '🫶', keywords: 'heart hands love care' },
+  { emoji: '💬', keywords: 'chat message talk bubble' },
+];
+
+export function filterDmEmojis(query: string): readonly EmojiCatalogItem[] {
+  const clean = query.trim().toLowerCase();
+  if (!clean) return DM_EMOJI_CATALOG;
+  return DM_EMOJI_CATALOG.filter(
+    (item) => item.keywords.includes(clean) || item.emoji.includes(clean)
+  );
+}
+
+export function validateSafeGifUrl(
+  rawUrl: string
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Paste an HTTPS .gif URL to preview and send.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Please enter a valid GIF URL starting with https://.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only secure HTTPS GIF links are allowed for safety.' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: 'GIF URL cannot contain spaces.' };
+  }
+  const pathLower = parsed.pathname.toLowerCase();
+  const hostLower = parsed.hostname.toLowerCase();
+  const looksLikeGif =
+    pathLower.endsWith('.gif') ||
+    pathLower.includes('.gif/') ||
+    parsed.searchParams.get('fm')?.toLowerCase() === 'gif' ||
+    hostLower.includes('giphy.com') ||
+    hostLower.includes('tenor.com');
+  if (!looksLikeGif) {
+    return {
+      ok: false,
+      error: 'Link does not look like a direct .gif image URL. Use a link ending in .gif.',
+    };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function canDeleteAllForEveryone(
+  messages: DmMessage[],
+  currentUserId: string
+): boolean {
+  if (!currentUserId || messages.length === 0) return false;
+  return messages.every(
+    (m) => m.senderId === currentUserId && !m.unsent && !m.localStatus
+  );
+}
+
+export function formatSelectedMessagesForCopy(
+  messages: DmMessage[],
+  currentUserId: string,
+  peerName: string
+): string {
+  return [...messages]
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .filter((m) => !m.unsent)
+    .map((m) => {
+      const who = m.senderId === currentUserId ? 'You' : peerName || 'User';
+      const body =
+        m.text?.trim() ||
+        m.sharedContent?.title ||
+        (m.type === 'audio'
+          ? '[Voice message]'
+          : m.type === 'image'
+          ? '[Photo]'
+          : m.type === 'video'
+          ? '[Video]'
+          : m.type === 'document'
+          ? `[Document: ${m.mediaName || 'file'}]`
+          : '[Message]');
+      return `${who}: ${body}`;
+    })
+    .join('\n');
+}
+
+// ============================================================
+// DM Upgrade 3.0 Pure Helpers
+// ============================================================
+
+export type DmInboxSortMode = 'recent' | 'unread' | 'name';
+
+export function sortConversationsWithPinsAndMode<
+  T extends {
+    id: string;
+    lastMessageAt?: number;
+    unreadCounts?: Record<string, number>;
+    participantIds?: string[];
+    participantProfiles?: Record<string, { name?: string }>;
+  }
+>(
+  conversations: T[],
+  pinnedIds: string[],
+  mode: DmInboxSortMode,
+  currentUserId: string
+): T[] {
+  const pinOrder = new Map<string, number>();
+  pinnedIds.forEach((id, idx) => pinOrder.set(id, idx));
+
+  const getName = (c: T): string => {
+    const otherId = c.participantIds?.find((id) => id !== currentUserId);
+    return (otherId ? c.participantProfiles?.[otherId]?.name : '')?.toLowerCase() || '';
+  };
+
+  return [...conversations].sort((a, b) => {
+    const aPin = pinOrder.has(a.id);
+    const bPin = pinOrder.has(b.id);
+    if (aPin && !bPin) return -1;
+    if (!aPin && bPin) return 1;
+
+    if (mode === 'unread' && (!aPin || !bPin)) {
+      const aUnread = (a.unreadCounts?.[currentUserId] || 0) > 0 ? 1 : 0;
+      const bUnread = (b.unreadCounts?.[currentUserId] || 0) > 0 ? 1 : 0;
+      if (bUnread !== aUnread) return bUnread - aUnread;
+    }
+
+    if (mode === 'name' && !aPin && !bPin) {
+      const cmp = getName(a).localeCompare(getName(b));
+      if (cmp !== 0) return cmp;
+    }
+
+    const timeDiff = (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+    if (timeDiff !== 0) return timeDiff;
+    if (aPin && bPin) return (pinOrder.get(a.id) ?? 0) - (pinOrder.get(b.id) ?? 0);
+    return 0;
+  });
+}
+
+export interface DmPerChatPrivacy {
+  hideReadReceipts: boolean;
+  hideTyping: boolean;
+  allowCalls: boolean;
+}
+
+export const DEFAULT_PER_CHAT_PRIVACY: DmPerChatPrivacy = {
+  hideReadReceipts: false,
+  hideTyping: false,
+  allowCalls: true,
+};
+
+const PER_CHAT_PRIVACY_PREFIX = 'vio_dm_chat_privacy_';
+const CALL_PRIVACY_PREFIX = 'vio_dm_call_privacy_';
+const EDIT_HISTORY_PREFIX = 'vio_dm_edit_history_';
+export const DM_MAX_EDIT_HISTORY_ENTRIES = 10;
+
+export function loadPerChatPrivacy(ownerUid: string, conversationId: string): DmPerChatPrivacy {
+  if (!ownerUid || !conversationId) return { ...DEFAULT_PER_CHAT_PRIVACY };
+  try {
+    const raw = localStorage.getItem(`${PER_CHAT_PRIVACY_PREFIX}${ownerUid}_${conversationId}`);
+    if (!raw) return { ...DEFAULT_PER_CHAT_PRIVACY };
+    const parsed = JSON.parse(raw) as Partial<DmPerChatPrivacy>;
+    return {
+      hideReadReceipts: Boolean(parsed.hideReadReceipts),
+      hideTyping: Boolean(parsed.hideTyping),
+      allowCalls: parsed.allowCalls !== false,
+    };
+  } catch {
+    return { ...DEFAULT_PER_CHAT_PRIVACY };
+  }
+}
+
+export function savePerChatPrivacy(
+  ownerUid: string,
+  conversationId: string,
+  settings: DmPerChatPrivacy
+): DmPerChatPrivacy {
+  const normalized: DmPerChatPrivacy = {
+    hideReadReceipts: Boolean(settings.hideReadReceipts),
+    hideTyping: Boolean(settings.hideTyping),
+    allowCalls: settings.allowCalls !== false,
+  };
+  if (!ownerUid || !conversationId) return normalized;
+  try {
+    const isDefault =
+      !normalized.hideReadReceipts && !normalized.hideTyping && normalized.allowCalls;
+    const key = `${PER_CHAT_PRIVACY_PREFIX}${ownerUid}_${conversationId}`;
+    if (isDefault) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(normalized));
+    }
+  } catch {
+    // storage unavailable
+  }
+  return normalized;
+}
+
+export type DmCallPrivacySetting = 'everyone' | 'following' | 'none';
+
+export function loadCallPrivacySetting(ownerUid: string): DmCallPrivacySetting {
+  if (!ownerUid) return 'everyone';
+  try {
+    const raw = localStorage.getItem(`${CALL_PRIVACY_PREFIX}${ownerUid}`);
+    if (raw === 'following' || raw === 'none' || raw === 'everyone') return raw;
+  } catch {
+    // storage unavailable
+  }
+  return 'everyone';
+}
+
+export function saveCallPrivacySetting(
+  ownerUid: string,
+  setting: DmCallPrivacySetting
+): DmCallPrivacySetting {
+  const safe: DmCallPrivacySetting =
+    setting === 'following' || setting === 'none' ? setting : 'everyone';
+  if (!ownerUid) return safe;
+  try {
+    localStorage.setItem(`${CALL_PRIVACY_PREFIX}${ownerUid}`, safe);
+  } catch {
+    // storage unavailable
+  }
+  return safe;
+}
+
+export function loadBlockedCallConversationIds(ownerUid: string): Set<string> {
+  const blocked = new Set<string>();
+  if (!ownerUid) return blocked;
+  try {
+    const prefix = `${PER_CHAT_PRIVACY_PREFIX}${ownerUid}_`;
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const convId = k.slice(prefix.length);
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<DmPerChatPrivacy>;
+      if (parsed.allowCalls === false && convId) {
+        blocked.add(convId);
+      }
+    }
+  } catch {
+    // storage unavailable
+  }
+  return blocked;
+}
+
+export interface DmEditHistoryEntry {
+  text: string;
+  editedAt: number;
+}
+
+export function loadMessageEditHistory(
+  ownerUid: string,
+  conversationId: string,
+  messageId: string
+): DmEditHistoryEntry[] {
+  if (!ownerUid || !conversationId || !messageId) return [];
+  try {
+    const raw = localStorage.getItem(`${EDIT_HISTORY_PREFIX}${ownerUid}_${conversationId}`);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, DmEditHistoryEntry[]>;
+    const list = map?.[messageId];
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((e) => e && typeof e.text === 'string' && typeof e.editedAt === 'number')
+      .slice(-DM_MAX_EDIT_HISTORY_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+export function loadConversationEditHistoryMap(
+  ownerUid: string,
+  conversationId: string
+): Record<string, DmEditHistoryEntry[]> {
+  if (!ownerUid || !conversationId) return {};
+  try {
+    const raw = localStorage.getItem(`${EDIT_HISTORY_PREFIX}${ownerUid}_${conversationId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, DmEditHistoryEntry[]>;
+  } catch {
+    return {};
+  }
+}
+
+export function recordMessageEditHistory(
+  ownerUid: string,
+  conversationId: string,
+  messageId: string,
+  previousText: string,
+  editedAt = Date.now()
+): DmEditHistoryEntry[] {
+  if (!ownerUid || !conversationId || !messageId || !previousText.trim()) return [];
+  const existingMap = loadConversationEditHistoryMap(ownerUid, conversationId);
+  const current = Array.isArray(existingMap[messageId]) ? existingMap[messageId] : [];
+  const next = [
+    ...current,
+    { text: previousText.slice(0, 2000), editedAt },
+  ].slice(-DM_MAX_EDIT_HISTORY_ENTRIES);
+  existingMap[messageId] = next;
+
+  // Keep storage bounded to the 60 most recently edited messages per chat
+  const keys = Object.keys(existingMap);
+  if (keys.length > 60) {
+    for (const k of keys.slice(0, keys.length - 60)) {
+      delete existingMap[k];
+    }
+  }
+  try {
+    localStorage.setItem(
+      `${EDIT_HISTORY_PREFIX}${ownerUid}_${conversationId}`,
+      JSON.stringify(existingMap)
+    );
+  } catch {
+    // storage unavailable
+  }
+  return next;
+}
+
+export const FIRESTORE_RULE_MAX_EXPIRY_MS = 8 * 24 * 60 * 60 * 1000;
+
+export function checkDisappearingExpiryCompatibility(mode: DisappearingMode): {
+  mode: DisappearingMode;
+  durationMs: number | null;
+  serverCompatible: boolean;
+  reason: string;
+} {
+  const durationMs = getDisappearingDurationMs(mode);
+  if (durationMs === null) {
+    return {
+      mode,
+      durationMs: null,
+      serverCompatible: true,
+      reason: 'Disappearing timer is off.',
+    };
+  }
+  if (durationMs <= FIRESTORE_RULE_MAX_EXPIRY_MS) {
+    return {
+      mode,
+      durationMs,
+      serverCompatible: true,
+      reason: 'Compatible with Firestore 8-day maximum expiry timestamp rule.',
+    };
+  }
+  return {
+    mode,
+    durationMs,
+    serverCompatible: false,
+    reason: 'Exceeds the current 8-day Firestore rule limit; acts as a device-local preview only.',
+  };
+}
+
+export type DmChatWallpaperId = 'none' | 'aurora' | 'dots' | 'grid' | 'midnight';
+
+export interface DmChatWallpaper {
+  id: DmChatWallpaperId;
+  name: string;
+  previewClass: string;
+  canvasStyle: { backgroundImage: string; backgroundSize?: string } | undefined;
+}
+
+export const DM_CHAT_WALLPAPERS: readonly DmChatWallpaper[] = [
+  {
+    id: 'none',
+    name: 'Default',
+    previewClass: 'bg-[var(--bg)]',
+    canvasStyle: undefined,
+  },
+  {
+    id: 'aurora',
+    name: 'VIO Aurora',
+    previewClass: 'bg-gradient-to-br from-[#155EEF]/20 via-[#713BFF]/15 to-[#00CFE8]/20',
+    canvasStyle: {
+      backgroundImage:
+        'radial-gradient(circle at 15% 18%, rgba(21,94,239,0.14), transparent 48%), radial-gradient(circle at 86% 24%, rgba(113,59,255,0.13), transparent 45%), radial-gradient(circle at 50% 90%, rgba(0,207,232,0.11), transparent 50%)',
+    },
+  },
+  {
+    id: 'dots',
+    name: 'Soft Dots',
+    previewClass: 'bg-[#155EEF]/10',
+    canvasStyle: {
+      backgroundImage: 'radial-gradient(rgba(113,59,255,0.22) 1px, transparent 1px)',
+      backgroundSize: '18px 18px',
+    },
+  },
+  {
+    id: 'grid',
+    name: 'Subtle Grid',
+    previewClass: 'bg-[#00CFE8]/10',
+    canvasStyle: {
+      backgroundImage:
+        'linear-gradient(rgba(21,94,239,0.08) 1px, transparent 1px), linear-gradient(90deg, rgba(21,94,239,0.08) 1px, transparent 1px)',
+      backgroundSize: '24px 24px',
+    },
+  },
+  {
+    id: 'midnight',
+    name: 'Deep Navy',
+    previewClass: 'bg-[#080D1C]',
+    canvasStyle: {
+      backgroundImage:
+        'linear-gradient(180deg, rgba(8,13,28,0.86) 0%, rgba(21,94,239,0.12) 55%, rgba(113,59,255,0.12) 100%)',
+    },
+  },
+];
+
+const CHAT_WALLPAPER_PREFIX = 'vio_dm_wallpaper_';
+
+export function getDmChatWallpaper(id: DmChatWallpaperId): DmChatWallpaper {
+  return DM_CHAT_WALLPAPERS.find((w) => w.id === id) || DM_CHAT_WALLPAPERS[0];
+}
+
+export function loadChatWallpaperId(ownerUid: string, conversationId: string): DmChatWallpaperId {
+  if (!ownerUid || !conversationId) return 'none';
+  try {
+    const raw = localStorage.getItem(`${CHAT_WALLPAPER_PREFIX}${ownerUid}_${conversationId}`);
+    if (DM_CHAT_WALLPAPERS.some((w) => w.id === raw)) {
+      return raw as DmChatWallpaperId;
+    }
+  } catch {
+    // storage unavailable
+  }
+  return 'none';
+}
+
+export function saveChatWallpaperId(
+  ownerUid: string,
+  conversationId: string,
+  wallpaperId: DmChatWallpaperId
+): DmChatWallpaperId {
+  const safe: DmChatWallpaperId = DM_CHAT_WALLPAPERS.some((w) => w.id === wallpaperId)
+    ? wallpaperId
+    : 'none';
+  if (!ownerUid || !conversationId) return safe;
+  try {
+    const key = `${CHAT_WALLPAPER_PREFIX}${ownerUid}_${conversationId}`;
+    if (safe === 'none') {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, safe);
+    }
+  } catch {
+    // storage unavailable
+  }
+  return safe;
+}

@@ -10,6 +10,7 @@ import {
   orderBy,
   query,
   setDoc,
+  startAfter,
   updateDoc,
   deleteDoc,
   Timestamp,
@@ -59,6 +60,7 @@ export {
   defaultDmRateLimiter,
   deriveMessageDeliveryState,
   DmRateLimiter,
+  extractSafeLinksFromText,
   formatExpiryCountdown,
   formatFileSize,
   formatMessagePreview,
@@ -74,6 +76,7 @@ export {
   isOtherUserTyping,
   isSafeMediaUrl,
   isValidDmId,
+  resolveLiveParticipantProfile,
   sanitizeDmText,
   validateDmAudioFile,
   validateDmDocumentFile,
@@ -195,6 +198,32 @@ export function subscribeMessages(
       }
     }
   );
+}
+
+/**
+ * Loads a bounded page of older messages strictly before `beforeCreatedAt` (no extra realtime listener).
+ */
+export async function fetchOlderMessages(
+  conversationId: string,
+  beforeCreatedAt: number,
+  pageSize = 50
+): Promise<{ messages: DmMessage[]; hasMore: boolean }> {
+  const path = `${DM_COLLECTIONS.CONVERSATIONS}/${conversationId}/${DM_COLLECTIONS.MESSAGES}`;
+  const q = query(
+    collection(db, path),
+    orderBy('createdAt', 'desc'),
+    startAfter(beforeCreatedAt),
+    limit(pageSize + 1)
+  );
+  const snapshot = await getDocs(q);
+  const docs: DmMessage[] = [];
+  snapshot.forEach((docSnap) => {
+    docs.push({ ...(docSnap.data() as DmMessage), id: docSnap.id });
+  });
+  const hasMore = docs.length > pageSize;
+  const page = hasMore ? docs.slice(0, pageSize) : docs;
+  page.reverse(); // chronological order
+  return { messages: page, hasMore };
 }
 
 export function subscribeUserPresence(

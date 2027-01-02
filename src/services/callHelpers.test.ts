@@ -6,9 +6,13 @@ import {
   generateCallId,
   getCallErrorMessage,
   isCallStale,
+  isCallerFollowedByUser,
   isTerminalCallStatus,
   isValidCallTransition,
+  isValidIceCandidatePayload,
+  isValidSdpDescription,
   shouldSurfaceIncomingCall,
+  validateIceServers,
 } from './callHelpers';
 import { CallSessionDocument } from '../types/calls';
 
@@ -122,6 +126,22 @@ assert.equal(
   shouldSurfaceIncomingCall({ call: incoming, currentUserId: 'userB', activeCallId: null, blockedUserIds: new Set(), now: baseTime + 65_000 }),
   'ignore'
 );
+assert.equal(
+  shouldSurfaceIncomingCall({ call: incoming, currentUserId: 'userB', activeCallId: null, blockedUserIds: new Set(), callPrivacySetting: 'none', now: baseTime + 1000 }),
+  'ignore'
+);
+assert.equal(
+  shouldSurfaceIncomingCall({ call: incoming, currentUserId: 'userB', activeCallId: null, blockedUserIds: new Set(), callPrivacySetting: 'following', isCallerFollowed: false, now: baseTime + 1000 }),
+  'ignore'
+);
+assert.equal(
+  shouldSurfaceIncomingCall({ call: incoming, currentUserId: 'userB', activeCallId: null, blockedUserIds: new Set(), callPrivacySetting: 'following', isCallerFollowed: true, now: baseTime + 1000 }),
+  'ring'
+);
+assert.equal(
+  shouldSurfaceIncomingCall({ call: incoming, currentUserId: 'userB', activeCallId: null, blockedUserIds: new Set(), isConversationCallMuted: true, now: baseTime + 1000 }),
+  'ignore'
+);
 
 // 7. Default ICE servers contain public STUN only (zero credentials in frontend)
 const stunServers = buildDefaultIceServers();
@@ -137,5 +157,37 @@ assert.match(getCallErrorMessage({ name: 'NotAllowedError' }, 'video'), /camera 
 assert.match(getCallErrorMessage({ name: 'NotAllowedError' }, 'audio'), /microphone access/i);
 assert.match(getCallErrorMessage({ code: 'permission-denied' }, 'audio'), /call signaling rules/i);
 assert.match(getCallErrorMessage({ name: 'NotFoundError' }, 'audio'), /no microphone/i);
+
+// 9. Real caller-follow matching fails closed & supports UID or channelId
+const followCall = makeCall({
+  callerId: 'callerUid1',
+  callerProfile: { uid: 'callerUid1', channelId: 'ch_caller1', name: 'Caller', handle: '@caller', avatar: '' },
+});
+assert.equal(isCallerFollowedByUser(followCall, null), false);
+assert.equal(isCallerFollowedByUser(followCall, new Set()), false);
+assert.equal(isCallerFollowedByUser(followCall, new Set(['otherUid'])), false);
+assert.equal(isCallerFollowedByUser(followCall, new Set(['callerUid1'])), true);
+assert.equal(isCallerFollowedByUser(followCall, new Set(['ch_caller1'])), true);
+assert.equal(isCallerFollowedByUser(followCall, new Set(['channel-callerUid1'])), true);
+
+// 10. ICE server configuration validator rejects unsafe/non-WebRTC schemes
+const filteredIce = validateIceServers([
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'turns:relay.example.com:5349', username: 'u', credential: 'c' },
+  { urls: 'https://evil.example.com/steal' },
+  { urls: 'javascript:alert(1)' },
+  { urls: ['turn:turn.example.com:3478', 'ftp://bad.example.com'] },
+]);
+assert.equal(filteredIce.length, 3);
+assert.equal(filteredIce[2].urls, 'turn:turn.example.com:3478');
+
+// 11. SDP & ICE candidate validation rejects malformed/oversized payloads
+assert.equal(isValidSdpDescription({ type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' }, 'offer'), true);
+assert.equal(isValidSdpDescription({ type: 'answer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' }, 'offer'), false);
+assert.equal(isValidSdpDescription({ type: 'offer', sdp: 'invalid' }, 'offer'), false);
+assert.equal(isValidSdpDescription({ type: 'offer', sdp: `v=0\r\nm=audio\u0000` }, 'offer'), false);
+assert.equal(isValidIceCandidatePayload({ candidate: 'candidate:1 1 udp 2122260223 192.0.2.1 54400 typ host' }), true);
+assert.equal(isValidIceCandidatePayload({ candidate: 'javascript:alert(1)' }), false);
+assert.equal(isValidIceCandidatePayload({ candidate: 'candidate:' + 'a'.repeat(5000) }), false);
 
 console.log('All callHelpers unit tests passed.');

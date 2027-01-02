@@ -280,6 +280,41 @@ export function removeDmOutboxItem(
   return next;
 }
 
+export const MAX_OUTBOX_AUTO_ATTEMPTS = 5;
+
+/**
+ * Recovers orphaned outbox items stuck in `'sending'` state after an unexpected
+ * WebView crash, tab close, or OS background kill so they resume cleanly on reconnect.
+ */
+export function recoverStuckSendingOutboxItems(
+  uid: string,
+  options?: { storage?: StorageLike | null }
+): { items: QueuedDmMessage[]; recoveredCount: number } {
+  if (!uid) return { items: [], recoveredCount: 0 };
+  const current = loadDmOutbox(uid, options);
+  let recoveredCount = 0;
+  const next = current.map((item) => {
+    if (item.status === 'sending') {
+      recoveredCount += 1;
+      return { ...item, status: 'queued' as const };
+    }
+    return item;
+  });
+  if (recoveredCount > 0) {
+    writeOutboxList(uid, next, options);
+  }
+  return { items: next, recoveredCount };
+}
+
+/**
+ * Returns true when an outbox item is eligible for automatic resend without
+ * risking endless retry loops on permanent failures or excessive attempts.
+ */
+export function shouldRetryOutboxItem(item: QueuedDmMessage): boolean {
+  if (item.status !== 'queued') return false;
+  return (item.attempts || 0) < MAX_OUTBOX_AUTO_ATTEMPTS;
+}
+
 export function clearDmOfflineData(
   uid: string,
   options?: { storage?: StorageLike | null }

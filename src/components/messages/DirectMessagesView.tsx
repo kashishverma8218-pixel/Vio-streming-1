@@ -45,6 +45,12 @@ import {
   Pin,
   PinOff,
   RefreshCw,
+  Archive,
+  ArchiveRestore,
+  Bell,
+  CheckSquare,
+  MoreVertical,
+  Square,
 } from 'lucide-react';
 import {
   QueuedDmMessage,
@@ -53,8 +59,10 @@ import {
   loadDmMessagesCache,
   loadDmOutbox,
   queuedItemToOptimisticMessage,
+  recoverStuckSendingOutboxItems,
   removeDmOutboxItem,
   saveDmMessagesCache,
+  shouldRetryOutboxItem,
   updateDmOutboxStatus,
 } from '../../services/dmOfflineQueue';
 import { CallMode, CallSessionDocument } from '../../types/calls';
@@ -66,44 +74,70 @@ import { DmSwipeableMessage } from './DmSwipeableMessage';
 import { DmVoiceMessagePlayer } from './DmVoiceMessagePlayer';
 import { DmVoiceRecorder } from './DmVoiceRecorder';
 import {
+  DEFAULT_PER_CHAT_PRIVACY,
   DM_LOCAL_NOTE_MAX_LENGTH,
+  DM_MAX_PINNED_CONVERSATIONS,
   DM_NOTE_QUICK_CHIPS,
   DM_STICKER_LIST,
   DisappearingMode,
+  DmCallPrivacySetting,
   DmChatThemeId,
+  DmChatWallpaperId,
+  DmEditHistoryEntry,
   DmInboxFilter,
+  DmInboxSortMode,
+  DmPerChatPrivacy,
   LocalDmNote,
   buildDmTimelineItems,
+  canDeleteAllForEveryone,
   clearDmDraft,
+  filterDmEmojis,
   formatCallCardMeta,
   formatDateSeparator,
   formatExactTimestamp,
+  formatSelectedMessagesForCopy,
   getDisappearingDurationMs,
   getDmChatTheme,
+  getDmChatWallpaper,
   getReadableTextColor,
   getShortDisplayName,
   isSingleEmojiMessage,
   loadAllChatThemeIds,
   loadAllDmDrafts,
+  loadArchivedConversationIds,
+  loadCallPrivacySetting,
   loadChatThemeId,
+  loadChatWallpaperId,
+  loadConversationEditHistoryMap,
   loadCustomChatThemeColor,
   loadDisappearingSetting,
   loadLocalDmNote,
+  loadPerChatPrivacy,
+  loadPinnedConversationIds,
   loadPinnedMessageIds,
+  loadRecentStickers,
   loadRestrictedUserIds,
   matchesDmInboxFilter,
   mergeStringRecord,
+  recordMessageEditHistory,
+  recordRecentSticker,
+  saveArchivedConversationIds,
+  saveCallPrivacySetting,
   saveChatThemeId,
+  saveChatWallpaperId,
   saveCustomChatThemeColor,
   saveDisappearingSetting,
   saveDmDraft,
   saveLocalDmNote,
+  savePerChatPrivacy,
+  savePinnedConversationIds,
   savePinnedMessageIds,
   saveRestrictedUserIds,
   shouldShowDateSeparator,
+  sortConversationsWithPinsAndMode,
+  validateSafeGifUrl,
 } from './dmUiHelpers';
 import {
-  DM_EMOJI_PICKER_LIST,
   DM_MAX_TEXT_LENGTH,
   DM_QUICK_REACTIONS,
   DmConversation,
@@ -124,7 +158,9 @@ import {
   deleteMessageForMe,
   deriveMessageDeliveryState,
   editDmMessage,
+  extractSafeLinksFromText,
   fetchMessageableUsers,
+  fetchOlderMessages,
   formatExpiryCountdown,
   formatFileSize,
   formatPresenceLabel,
@@ -132,7 +168,6 @@ import {
   getDocumentTypeLabel,
   getMessageExpiresAtMs,
   getOrCreateConversation,
-  getParticipantOtherThan,
   groupMessageReactions,
   isMessageExpired,
   isOtherUserTyping,
@@ -140,6 +175,7 @@ import {
   markConversationDelivered,
   markConversationRead,
   reportDmTarget,
+  resolveLiveParticipantProfile,
   saveDmPresenceAndPrivacy,
   sendDmMessage,
   setTypingStatus,
@@ -184,12 +220,13 @@ interface DirectMessagesViewProps {
     callee: DmParticipantProfile;
     mode: CallMode;
   }) => void;
+  onToggleFollow?: (channelId: string) => void;
   embedded?: boolean;
   onThreadOpenChange?: (open: boolean) => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
 
-type InboxTab = 'all' | 'primary' | 'requests';
+type InboxTab = 'all' | 'primary' | 'requests' | 'archived';
 
 function formatBubbleTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -212,20 +249,37 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   onPlayVideo,
   onPlayReel,
   onStartCall,
+  onToggleFollow,
   embedded = false,
   onThreadOpenChange,
   onRegisterBackHandler,
 }) => {
   const [inboxTab, setInboxTab] = useState<InboxTab>('primary');
   const [inboxFilter, setInboxFilter] = useState<DmInboxFilter>('all');
+  const [inboxSortMode, setInboxSortMode] = useState<DmInboxSortMode>('recent');
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [pinnedConvIds, setPinnedConvIds] = useState<string[]>([]);
+  const [archivedConvIds, setArchivedConvIds] = useState<string[]>([]);
+  const [openConvMenuId, setOpenConvMenuId] = useState<string | null>(null);
+  const [callPrivacy, setCallPrivacy] = useState<DmCallPrivacySetting>('everyone');
+  const [perChatPrivacy, setPerChatPrivacy] = useState<DmPerChatPrivacy>(() => ({
+    ...DEFAULT_PER_CHAT_PRIVACY,
+  }));
+  const [editHistoryMap, setEditHistoryMap] = useState<Record<string, DmEditHistoryEntry[]>>({});
+  const [expandedEditHistoryMsgId, setExpandedEditHistoryMsgId] = useState<string | null>(null);
   const [selectedConvId, setSelectedConvId] = useState<string | null>(initialConversationId || null);
   const [messages, setMessages] = useState<DmMessage[]>([]);
+  const [olderMessages, setOlderMessages] = useState<DmMessage[]>([]);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [optimisticMessages, setOptimisticMessages] = useState<DmMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [messagesError, setMessagesError] = useState<string | null>(null);
   const [otherPresence, setOtherPresence] = useState<DmPresenceSettings | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
 
   const [draft, setDraft] = useState('');
   const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
@@ -239,7 +293,12 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const [forwardingToConvId, setForwardingToConvId] = useState<string | null>(null);
   const [pinnedMsgIds, setPinnedMsgIds] = useState<string[]>([]);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [emojiTab, setEmojiTab] = useState<'emoji' | 'stickers'>('emoji');
+  const [emojiTab, setEmojiTab] = useState<'emoji' | 'stickers' | 'gifs'>('emoji');
+  const [emojiSearch, setEmojiSearch] = useState('');
+  const [recentStickers, setRecentStickers] = useState<string[]>([]);
+  const [gifUrlInput, setGifUrlInput] = useState('');
+  const [gifSearchInput, setGifSearchInput] = useState('');
+  const [gifPreviewError, setGifPreviewError] = useState<string | null>(null);
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showSharePicker, setShowSharePicker] = useState(false);
   const [sharePickerTab, setSharePickerTab] = useState<'videos' | 'reels'>('videos');
@@ -278,6 +337,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   // Per-chat local visual customization & cross-device safety state
   const [chatThemeId, setChatThemeId] = useState<DmChatThemeId>('vio_classic');
   const [customThemeColor, setCustomThemeColor] = useState<string>('#155EEF');
+  const [chatWallpaperId, setChatWallpaperId] = useState<DmChatWallpaperId>('none');
   const [disappearingMode, setDisappearingMode] = useState<DisappearingMode>('off');
   const [restrictedUserIds, setRestrictedUserIds] = useState<Set<string>>(() => new Set());
   const [safetyConfirm, setSafetyConfirm] = useState<{
@@ -490,10 +550,44 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     setShowAttachMenu(false);
     setShowEmojiPicker(false);
     setActiveActionMsgId(null);
+    setOpenConvMenuId(null);
+    setOlderMessages([]);
+    setHasMoreHistory(false);
+    setLoadingOlder(false);
+    setSelectMode(false);
+    setSelectedMsgIds(new Set());
+    setExpandedEditHistoryMsgId(null);
+    if (currentUser?.uid && selectedConvId) {
+      setPerChatPrivacy(loadPerChatPrivacy(currentUser.uid, selectedConvId));
+      setEditHistoryMap(loadConversationEditHistoryMap(currentUser.uid, selectedConvId));
+      setChatWallpaperId(loadChatWallpaperId(currentUser.uid, selectedConvId));
+    } else {
+      setPerChatPrivacy({ ...DEFAULT_PER_CHAT_PRIVACY });
+      setEditHistoryMap({});
+      setChatWallpaperId('none');
+    }
     return () => {
       flushPendingDraftSync();
     };
   }, [selectedConvId, currentUser?.uid, flushPendingDraftSync]);
+
+  // Load account-scoped pinned/archived conversations, recent stickers, and call privacy on sign-in / account switch
+  useEffect(() => {
+    const uid = currentUser?.uid || '';
+    if (!uid) {
+      setPinnedConvIds([]);
+      setArchivedConvIds([]);
+      setRecentStickers([]);
+      setCallPrivacy('everyone');
+      setOpenConvMenuId(null);
+      return;
+    }
+    setPinnedConvIds(loadPinnedConversationIds(uid));
+    setArchivedConvIds(loadArchivedConversationIds(uid));
+    setRecentStickers(loadRecentStickers(uid));
+    setCallPrivacy(loadCallPrivacySetting(uid));
+    setOpenConvMenuId(null);
+  }, [currentUser?.uid]);
 
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setToast({ text, tone });
@@ -532,8 +626,16 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   );
 
   const otherParticipant = useMemo(
-    () => (selectedConv && currentUser ? getParticipantOtherThan(selectedConv, currentUser.uid) : null),
-    [selectedConv, currentUser]
+    () =>
+      selectedConv && currentUser
+        ? resolveLiveParticipantProfile(selectedConv, currentUser.uid, channels)
+        : null,
+    [selectedConv, currentUser, channels]
+  );
+
+  const activeWallpaper = useMemo(
+    () => getDmChatWallpaper(chatWallpaperId),
+    [chatWallpaperId]
   );
 
   const isOtherBlocked = Boolean(otherParticipant && blockedUserIds.has(otherParticipant.uid));
@@ -584,6 +686,9 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       selectedConvId,
       (items) => {
         setMessages(items);
+        if (items.length >= 80) {
+          setHasMoreHistory(true);
+        }
         saveDmMessagesCache(uid, selectedConvId, items);
         setLoadingMessages(false);
         setMessagesError(null);
@@ -615,8 +720,11 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
     const uid = currentUser.uid;
-    const pending = loadDmOutbox(uid).filter((item) => item.status === 'queued');
-    setQueuedTotalCount(pending.length);
+    const { items: recoveredOutbox } = recoverStuckSendingOutboxItems(uid);
+    const pending = recoveredOutbox.filter((item) => shouldRetryOutboxItem(item));
+    setQueuedTotalCount(
+      recoveredOutbox.filter((item) => item.status === 'queued' || item.status === 'sending').length
+    );
     if (pending.length === 0) return;
 
     flushingOutboxRef.current = true;
@@ -646,6 +754,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             mediaMimeType: item.mediaMimeType,
             mediaName: item.mediaName,
             mediaSize: item.mediaSize,
+            audioDurationSec: item.audioDurationSec,
             sharedContent: item.sharedContent,
             replyTo: item.replyTo,
             clientId: item.clientId,
@@ -656,7 +765,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             await new Promise((resolve) => window.setTimeout(resolve, 450));
           }
         } catch (err) {
-          if (isTransientNetworkError(err)) {
+          const nextAttempts = (item.attempts || 0) + 1;
+          if (isTransientNetworkError(err) && nextAttempts < 5) {
             updateDmOutboxStatus(uid, item.clientId, 'queued');
             if (selectedConvId === item.conversationId) {
               setOptimisticMessages((prev) =>
@@ -719,7 +829,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   // Mark conversation delivered & read when opened (skip redundant Firestore writes when already delivered)
   useEffect(() => {
     if (!selectedConv || !currentUser?.uid) return;
-    const shareReceipt = myPresence?.showReadReceipts !== false;
+    const shareReceipt =
+      myPresence?.showReadReceipts !== false && !perChatPrivacy.hideReadReceipts;
     const hasIncomingMessage =
       Boolean(selectedConv.lastMessageSenderId) &&
       selectedConv.lastMessageSenderId !== currentUser.uid;
@@ -739,6 +850,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     selectedConv?.lastMessageAt,
     currentUser?.uid,
     myPresence?.showReadReceipts,
+    perChatPrivacy.hideReadReceipts,
   ]);
 
   // Register Android back button handler to close DM layers in proper order
@@ -793,6 +905,36 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         setVoiceRecorderOpen(false);
         return true;
       }
+      if (openConvMenuId) {
+        setOpenConvMenuId(null);
+        return true;
+      }
+      if (activeActionMsgId) {
+        setActiveActionMsgId(null);
+        return true;
+      }
+      if (expandedEditHistoryMsgId) {
+        setExpandedEditHistoryMsgId(null);
+        return true;
+      }
+      if (showEmojiPicker) {
+        setShowEmojiPicker(false);
+        return true;
+      }
+      if (showAttachMenu) {
+        setShowAttachMenu(false);
+        return true;
+      }
+      if (editingMsg) {
+        setEditingMsg(null);
+        setDraft('');
+        return true;
+      }
+      if (selectMode) {
+        setSelectMode(false);
+        setSelectedMsgIds(new Set());
+        return true;
+      }
       if (inChatSearchOpen) {
         setInChatSearchOpen(false);
         setInChatSearchQuery('');
@@ -821,6 +963,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     privacyModalOpen,
     chatInfoOpen,
     voiceRecorderOpen,
+    openConvMenuId,
+    activeActionMsgId,
+    expandedEditHistoryMsgId,
+    showEmojiPicker,
+    showAttachMenu,
+    editingMsg,
+    selectMode,
     inChatSearchOpen,
     selectedConvId,
   ]);
@@ -897,6 +1046,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     allCount,
     primaryCount,
     requestsCount,
+    archivedCount,
+    archivedUnreadCount,
     unreadCount,
     activeTabCount,
     activeTabUnreadCount,
@@ -909,6 +1060,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         allCount: 0,
         primaryCount: 0,
         requestsCount: 0,
+        archivedCount: 0,
+        archivedUnreadCount: 0,
         unreadCount: 0,
         activeTabCount: 0,
         activeTabUnreadCount: 0,
@@ -920,13 +1073,22 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const allVisible: DmConversation[] = [];
     const primary: DmConversation[] = [];
     const requests: DmConversation[] = [];
+    const archived: DmConversation[] = [];
+    const archivedSet = new Set(archivedConvIds);
     let primaryUnreadTotal = 0;
+    let archivedUnreadTotal = 0;
     const peers: { convId: string; profile: DmParticipantProfile; unread: number }[] = [];
 
     for (const c of conversations) {
       if (c.hiddenFor?.includes(currentUser.uid)) continue;
-      const other = getParticipantOtherThan(c, currentUser.uid);
+      const other = resolveLiveParticipantProfile(c, currentUser.uid, channels);
       if (other && blockedUserIds.has(other.uid)) continue;
+      const unreadVal = c.unreadCounts?.[currentUser.uid] || 0;
+      if (archivedSet.has(c.id)) {
+        archived.push(c);
+        if (unreadVal > 0) archivedUnreadTotal++;
+        continue;
+      }
       allVisible.push(c);
       const isReq =
         (c.status === 'request' && c.initiatorId !== currentUser.uid) ||
@@ -935,7 +1097,6 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         requests.push(c);
       } else {
         primary.push(c);
-        const unreadVal = c.unreadCounts?.[currentUser.uid] || 0;
         if (unreadVal > 0) primaryUnreadTotal++;
         if (other && peers.length < 12) {
           peers.push({ convId: c.id, profile: other, unread: unreadVal });
@@ -944,8 +1105,15 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     }
 
     const base =
-      inboxTab === 'requests' ? requests : inboxTab === 'all' ? allVisible : primary;
-    const filterCountBase = inboxTab === 'all' ? allVisible : primary;
+      inboxTab === 'requests'
+        ? requests
+        : inboxTab === 'archived'
+        ? archived
+        : inboxTab === 'all'
+        ? allVisible
+        : primary;
+    const filterCountBase =
+      inboxTab === 'all' ? allVisible : inboxTab === 'archived' ? archived : primary;
     let tabUnread = 0;
     let tabUnanswered = 0;
     for (const c of filterCountBase) {
@@ -954,13 +1122,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     }
 
     const byFilter =
-      inboxTab === 'requests'
+      inboxTab === 'requests' || inboxTab === 'archived'
         ? base
         : base.filter((c) => matchesDmInboxFilter(c, currentUser.uid, inboxFilter));
     const q = searchQuery.trim().toLowerCase();
-    const filtered = q
+    const filteredRaw = q
       ? byFilter.filter((c) => {
-          const other = getParticipantOtherThan(c, currentUser.uid);
+          const other = resolveLiveParticipantProfile(c, currentUser.uid, channels);
           const draftText = draftsByConv[c.id] || '';
           return (
             other?.name.toLowerCase().includes(q) ||
@@ -970,11 +1138,19 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           );
         })
       : byFilter;
+    const filtered = sortConversationsWithPinsAndMode(
+      filteredRaw,
+      pinnedConvIds,
+      inboxSortMode,
+      currentUser.uid
+    );
 
     return {
       allCount: allVisible.length,
       primaryCount: primary.length,
       requestsCount: requests.length,
+      archivedCount: archived.length,
+      archivedUnreadCount: archivedUnreadTotal,
       unreadCount: primaryUnreadTotal,
       activeTabCount: filterCountBase.length,
       activeTabUnreadCount: tabUnread,
@@ -982,17 +1158,141 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       recentPeers: peers,
       filteredConversations: filtered,
     };
-  }, [conversations, currentUser, inboxTab, inboxFilter, searchQuery, blockedUserIds, restrictedUserIds, draftsByConv]);
+  }, [
+    conversations,
+    currentUser,
+    channels,
+    inboxTab,
+    inboxFilter,
+    inboxSortMode,
+    searchQuery,
+    blockedUserIds,
+    restrictedUserIds,
+    draftsByConv,
+    pinnedConvIds,
+    archivedConvIds,
+  ]);
 
   const combinedMessages = useMemo(() => {
     if (!currentUser) return [];
     const now = Date.now();
-    const visibleRemote = messages.filter(
-      (m) => !m.deletedFor?.includes(currentUser.uid) && !isMessageExpired(m, now)
+    const seenIds = new Set<string>();
+    const merged: DmMessage[] = [];
+    for (const m of [...olderMessages, ...messages]) {
+      if (seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      if (!m.deletedFor?.includes(currentUser.uid) && !isMessageExpired(m, now)) {
+        merged.push(m);
+      }
+    }
+    merged.sort((a, b) => a.createdAt - b.createdAt);
+    const visibleLocal = optimisticMessages.filter(
+      (m) => !seenIds.has(m.id) && !isMessageExpired(m, now)
     );
-    const visibleLocal = optimisticMessages.filter((m) => !isMessageExpired(m, now));
-    return [...visibleRemote, ...visibleLocal];
-  }, [messages, optimisticMessages, currentUser]);
+    return [...merged, ...visibleLocal];
+  }, [olderMessages, messages, optimisticMessages, currentUser]);
+
+  const filteredEmojis = useMemo(() => filterDmEmojis(emojiSearch), [emojiSearch]);
+
+  const gifValidation = useMemo(() => {
+    if (!gifUrlInput.trim()) return null;
+    return validateSafeGifUrl(gifUrlInput);
+  }, [gifUrlInput]);
+
+  const selectedMessagesList = useMemo(
+    () => combinedMessages.filter((m) => selectedMsgIds.has(m.id)),
+    [combinedMessages, selectedMsgIds]
+  );
+
+  const canBulkUnsend = useMemo(
+    () => Boolean(currentUser && canDeleteAllForEveryone(selectedMessagesList, currentUser.uid)),
+    [selectedMessagesList, currentUser]
+  );
+
+  const handleTogglePinConv = useCallback(
+    (convId: string) => {
+      if (!currentUser?.uid) return;
+      setPinnedConvIds((prev) => {
+        const isPinned = prev.includes(convId);
+        if (!isPinned && prev.length >= DM_MAX_PINNED_CONVERSATIONS) {
+          showToast(`You can pin up to ${DM_MAX_PINNED_CONVERSATIONS} conversations.`, 'error');
+          return prev;
+        }
+        const next = isPinned ? prev.filter((id) => id !== convId) : [convId, ...prev];
+        const saved = savePinnedConversationIds(currentUser.uid, next);
+        showToast(isPinned ? 'Conversation unpinned.' : 'Conversation pinned to top.');
+        return saved;
+      });
+      setOpenConvMenuId(null);
+    },
+    [currentUser?.uid, showToast]
+  );
+
+  const handleToggleArchiveConv = useCallback(
+    (convId: string) => {
+      if (!currentUser?.uid) return;
+      setArchivedConvIds((prev) => {
+        const isArchived = prev.includes(convId);
+        const next = isArchived ? prev.filter((id) => id !== convId) : [...prev, convId];
+        const saved = saveArchivedConversationIds(currentUser.uid, next);
+        showToast(isArchived ? 'Moved back to Primary inbox.' : 'Conversation archived.');
+        return saved;
+      });
+      setOpenConvMenuId(null);
+    },
+    [currentUser?.uid, showToast]
+  );
+
+  const handleLoadOlderMessages = useCallback(async () => {
+    if (!selectedConvId || loadingOlder || !hasMoreHistory) return;
+    const allLoaded = [...olderMessages, ...messages];
+    if (allLoaded.length === 0) {
+      setHasMoreHistory(false);
+      return;
+    }
+    const earliest = Math.min(...allLoaded.map((m) => m.createdAt));
+    const scrollEl = messagesScrollRef.current;
+    const prevScrollHeight = scrollEl?.scrollHeight ?? 0;
+    const prevScrollTop = scrollEl?.scrollTop ?? 0;
+
+    setLoadingOlder(true);
+    try {
+      const res = await fetchOlderMessages(selectedConvId, earliest, 50);
+      setHasMoreHistory(res.hasMore);
+      if (res.messages.length > 0) {
+        setOlderMessages((prev) => {
+          const map = new Map<string, DmMessage>();
+          for (const m of res.messages) map.set(m.id, m);
+          for (const m of prev) map.set(m.id, m);
+          return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+        });
+        window.requestAnimationFrame(() => {
+          if (messagesScrollRef.current) {
+            const delta = messagesScrollRef.current.scrollHeight - prevScrollHeight;
+            messagesScrollRef.current.scrollTop = prevScrollTop + delta;
+          }
+        });
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not load older messages.', 'error');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [selectedConvId, loadingOlder, hasMoreHistory, olderMessages, messages, showToast]);
+
+  const toggleMessageSelection = useCallback((msgId: string) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  }, []);
+
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedMsgIds(new Set());
+  }, []);
 
   const timelineItems = useMemo(
     () => buildDmTimelineItems(combinedMessages, callHistory),
@@ -1114,7 +1414,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
   const handleForwardToConversation = useCallback(
     async (targetConv: DmConversation) => {
       if (!forwardingMsg || !currentUser?.uid) return;
-      const targetOther = getParticipantOtherThan(targetConv, currentUser.uid);
+      const targetOther = resolveLiveParticipantProfile(targetConv, currentUser.uid, channels);
       setForwardingToConvId(targetConv.id);
       try {
         await sendDmMessage({
@@ -1139,7 +1439,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
         setForwardingToConvId(null);
       }
     },
-    [forwardingMsg, currentUser?.uid, showToast]
+    [forwardingMsg, currentUser?.uid, channels, showToast]
   );
 
   const handleSelectDisappearing = useCallback(
@@ -1334,7 +1634,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       composerRef.current.style.height = `${Math.min(110, composerRef.current.scrollHeight)}px`;
     }
     if (!selectedConv || !currentUser?.uid || isOtherBlocked) return;
-    if (myPresence?.showTypingIndicators === false) return;
+    if (myPresence?.showTypingIndicators === false || perChatPrivacy.hideTyping) return;
     const now = Date.now();
     if (value.trim() && now - lastTypingSentRef.current > 2500) {
       lastTypingSentRef.current = now;
@@ -1513,6 +1813,16 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
       try {
         const res = await editDmMessage(selectedConv, target, currentUser.uid, clean);
         if (res === 'synced') {
+          if (target.text && target.text !== clean) {
+            const updatedHistory = recordMessageEditHistory(
+              currentUser.uid,
+              selectedConv.id,
+              target.id,
+              target.text,
+              Date.now()
+            );
+            setEditHistoryMap((prev) => ({ ...prev, [target.id]: updatedHistory }));
+          }
           showToast('Message updated.');
         } else {
           showToast(
@@ -1828,14 +2138,14 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
     const map = new Map<string, DmPrivacyUserSummary>();
     if (currentUser) {
       for (const c of conversations) {
-        const other = getParticipantOtherThan(c, currentUser.uid);
+        const other = resolveLiveParticipantProfile(c, currentUser.uid, channels);
         if (other && !map.has(other.uid)) {
           map.set(other.uid, { uid: other.uid, name: other.name, handle: other.handle });
         }
       }
     }
     return map;
-  }, [conversations, currentUser]);
+  }, [conversations, currentUser, channels]);
 
   const blockedUserSummaries = useMemo(
     () =>
@@ -2039,32 +2349,63 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               </button>
             </div>
 
-            {/* Active Filter Indicator */}
-            {inboxFilter !== 'all' && inboxTab !== 'requests' && (
-              <div className="flex items-center justify-between text-[12px] px-0.5">
-                <span className="text-[var(--ink-medium)]">
-                  Showing{' '}
-                  <span className="font-semibold text-[var(--ink)]">
-                    {inboxFilter === 'unread' ? 'Unread chats' : 'Needs reply'}
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setInboxFilter('all')}
-                  className="font-semibold text-[#155EEF] dark:text-[#00CFE8] hover:underline cursor-pointer"
-                >
-                  Clear
-                </button>
+            {/* Active Filter / Sort Controls */}
+            <div className="flex items-center justify-between gap-2 text-[11px] px-0.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {inboxTab !== 'requests' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setInboxFilter((prev) => (prev === 'unread' ? 'all' : 'unread'))
+                    }
+                    className={`rounded-full px-2.5 py-0.5 font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      inboxFilter === 'unread'
+                        ? 'bg-[#155EEF] text-white'
+                        : 'bg-[var(--surface)] text-[var(--ink-medium)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    Unread{activeTabUnreadCount > 0 ? ` (${activeTabUnreadCount})` : ''}
+                  </button>
+                )}
+                {inboxFilter === 'unanswered' && inboxTab !== 'requests' && (
+                  <button
+                    type="button"
+                    onClick={() => setInboxFilter('all')}
+                    className="rounded-full bg-[#713BFF]/15 text-[#713BFF] dark:text-[#00CFE8] px-2.5 py-0.5 font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Needs reply ×
+                  </button>
+                )}
               </div>
-            )}
+              <button
+                type="button"
+                onClick={() =>
+                  setInboxSortMode((prev) =>
+                    prev === 'recent' ? 'unread' : prev === 'unread' ? 'name' : 'recent'
+                  )
+                }
+                aria-label="Change conversation sort order"
+                className="text-[11px] font-medium text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Sort:{' '}
+                <span className="font-semibold text-[var(--ink)]">
+                  {inboxSortMode === 'recent'
+                    ? 'Recent'
+                    : inboxSortMode === 'unread'
+                    ? 'Unread first'
+                    : 'A–Z'}
+                </span>
+              </button>
+            </div>
 
             {/* Tabs (clean hairline underline) */}
-            <div className="grid grid-cols-3 pt-0.5">
+            <div className="grid grid-cols-4 pt-0.5">
               {(
                 [
                   { id: 'all', label: 'All', count: allCount },
                   { id: 'primary', label: 'Primary', count: primaryCount },
                   { id: 'requests', label: 'Requests', count: requestsCount },
+                  { id: 'archived', label: 'Archived', count: archivedCount },
                 ] as const
               ).map((tab) => {
                 const active = inboxTab === tab.id;
@@ -2073,23 +2414,28 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     key={tab.id}
                     type="button"
                     onClick={() => setInboxTab(tab.id)}
-                    className={`relative flex items-center justify-center gap-1.5 py-2.5 text-[13px] transition-colors cursor-pointer ${
+                    className={`relative flex items-center justify-center gap-1 py-2.5 text-[12px] transition-colors cursor-pointer ${
                       active
                         ? 'font-bold text-[var(--ink)]'
                         : 'font-medium text-[var(--ink-medium)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    <span>{tab.label}</span>
+                    <span className="truncate">{tab.label}</span>
                     {tab.id === 'requests' && tab.count > 0 && (
                       <span className="text-[11px] font-semibold text-[#155EEF] dark:text-[#00CFE8]">
                         {tab.count}
+                      </span>
+                    )}
+                    {tab.id === 'archived' && archivedUnreadCount > 0 && (
+                      <span className="text-[11px] font-semibold text-[#713BFF] dark:text-[#00CFE8]">
+                        {archivedUnreadCount}
                       </span>
                     )}
                     {tab.id === 'primary' && unreadCount > 0 && (
                       <span className="h-1.5 w-1.5 rounded-full bg-[#155EEF] dark:bg-[#00CFE8]" />
                     )}
                     {active && (
-                      <span className="absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-[var(--ink)]" />
+                      <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-[var(--ink)]" />
                     )}
                   </button>
                 );
@@ -2197,6 +2543,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   <p className="text-sm font-semibold text-[var(--ink)]">
                     {inboxTab === 'requests'
                       ? 'No recent message requests'
+                      : inboxTab === 'archived'
+                      ? 'No archived chats'
                       : inboxFilter === 'unread'
                       ? 'No unread messages'
                       : inboxFilter === 'unanswered'
@@ -2208,6 +2556,8 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                   <p className="text-xs text-[var(--ink-medium)] max-w-[240px] leading-relaxed">
                     {inboxTab === 'requests'
                       ? 'Messages from people you restrict or haven’t accepted will wait privately here.'
+                      : inboxTab === 'archived'
+                      ? 'Archive a chat to keep your Primary inbox clean without deleting messages.'
                       : inboxFilter !== 'all'
                       ? 'Clear the filter to see all your chats.'
                       : 'Start a private chat with any creator on VIO.'}
@@ -2226,108 +2576,201 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             ) : (
               <div className="py-1 divide-y divide-[var(--border-subtle)]/35">
                 {filteredConversations.map((conv) => {
-                  const other = getParticipantOtherThan(conv, currentUser.uid);
+                  const other = resolveLiveParticipantProfile(conv, currentUser.uid, channels);
                   if (!other) return null;
                   const unread = conv.unreadCounts?.[currentUser.uid] || 0;
                   const isSelected = conv.id === selectedConvId;
                   const typingNow = isOtherUserTyping(conv, currentUser.uid);
                   const convMuted = conv.mutedBy?.includes(currentUser.uid);
+                  const convPinned = pinnedConvIds.includes(conv.id);
+                  const convArchived = archivedConvIds.includes(conv.id);
                   const convRestricted = restrictedUserIds.has(other.uid);
                   const savedDraft = draftsByConv[conv.id];
                   const relativeTime = formatRelativeMessageTime(conv.lastMessageAt);
+                  const menuOpen = openConvMenuId === conv.id;
 
                   return (
-                    <button
+                    <div
                       key={conv.id}
-                      type="button"
-                      onClick={() => setSelectedConvId(conv.id)}
-                      className={`w-full min-h-[68px] flex items-center gap-3 px-4 py-2.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#155EEF]/50 ${
-                        isSelected
-                          ? 'bg-[var(--surface)]'
-                          : 'hover:bg-[var(--surface)]/55'
+                      className={`relative flex items-center transition-colors ${
+                        isSelected ? 'bg-[var(--surface)]' : 'hover:bg-[var(--surface)]/55'
                       }`}
                     >
-                      <div className="relative shrink-0">
-                        <img
-                          src={other.avatar || DEFAULT_AVATAR_URL}
-                          alt={other.name}
-                          referrerPolicy="no-referrer"
-                          className="h-13 w-13 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]/70"
-                        />
-                        {unread > 0 && (
-                          <span className="absolute right-0 bottom-0 h-3 w-3 rounded-full bg-[#155EEF] ring-2 ring-[var(--bg)]" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <span
-                              className={`text-[14px] truncate ${
-                                unread > 0
-                                  ? 'font-bold text-[var(--ink)]'
-                                  : 'font-semibold text-[var(--ink)]'
-                              }`}
-                            >
-                              {other.name}
-                            </span>
-                            {other.verified && (
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
-                            )}
-                            {convMuted && (
-                              <BellOff className="h-3 w-3 shrink-0 text-[var(--ink-medium)]" aria-label="Muted" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenConvMenuId(null);
+                          setSelectedConvId(conv.id);
+                        }}
+                        className="flex-1 min-w-0 min-h-[68px] flex items-center gap-3 pl-4 pr-1 py-2.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#155EEF]/50"
+                      >
+                        <div className="relative shrink-0">
+                          <img
+                            src={other.avatar || DEFAULT_AVATAR_URL}
+                            alt={other.name}
+                            referrerPolicy="no-referrer"
+                            className="h-13 w-13 rounded-full object-cover bg-[var(--thumb-bg)] ring-1 ring-[var(--border-subtle)]/70"
+                          />
+                          {unread > 0 && (
+                            <span className="absolute right-0 bottom-0 h-3 w-3 rounded-full bg-[#155EEF] ring-2 ring-[var(--bg)]" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <span
+                                className={`text-[14px] truncate ${
+                                  unread > 0
+                                    ? 'font-bold text-[var(--ink)]'
+                                    : 'font-semibold text-[var(--ink)]'
+                                }`}
+                              >
+                                {other.name}
+                              </span>
+                              {other.verified && (
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#155EEF] dark:text-[#00CFE8]" />
+                              )}
+                              {convPinned && (
+                                <Pin
+                                  className="h-3 w-3 shrink-0 text-[#155EEF] dark:text-[#00CFE8]"
+                                  aria-label="Pinned"
+                                />
+                              )}
+                              {convMuted && (
+                                <BellOff
+                                  className="h-3 w-3 shrink-0 text-[var(--ink-medium)]"
+                                  aria-label="Muted"
+                                />
+                              )}
+                            </div>
+                            {relativeTime && (
+                              <span
+                                className={`text-[11px] tabular-nums shrink-0 ${
+                                  unread > 0
+                                    ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
+                                    : 'text-[var(--ink-medium)]'
+                                }`}
+                              >
+                                {relativeTime}
+                              </span>
                             )}
                           </div>
-                          {relativeTime && (
-                            <span
-                              className={`text-[11px] tabular-nums shrink-0 ${
-                                unread > 0
+                          <div className="mt-0.5 flex items-center justify-between gap-2">
+                            <p
+                              className={`text-[13px] truncate ${
+                                typingNow
                                   ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
+                                  : unread > 0
+                                  ? 'font-semibold text-[var(--ink)]'
                                   : 'text-[var(--ink-medium)]'
                               }`}
                             >
-                              {relativeTime}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 flex items-center justify-between gap-2">
-                          <p
-                            className={`text-[13px] truncate ${
-                              typingNow
-                                ? 'font-semibold text-[#155EEF] dark:text-[#00CFE8]'
-                                : unread > 0
-                                ? 'font-semibold text-[var(--ink)]'
-                                : 'text-[var(--ink-medium)]'
-                            }`}
-                          >
-                            {typingNow ? (
-                              'Typing...'
-                            ) : savedDraft ? (
-                              <>
-                                <span className="font-semibold text-rose-500">Draft: </span>
-                                <span>{savedDraft}</span>
-                              </>
-                            ) : conv.lastMessageSenderId === currentUser.uid &&
-                              conv.lastMessageText ? (
-                              `You: ${conv.lastMessageText}`
-                            ) : (
-                              conv.lastMessageText || 'Say hello'
-                            )}
-                          </p>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {convRestricted && (
-                              <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                                Restricted
-                              </span>
-                            )}
-                            {unread > 0 && (
-                              <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-[#155EEF] text-[10px] font-bold tabular-nums text-white">
-                                {unread > 99 ? '99+' : unread}
-                              </span>
-                            )}
+                              {typingNow ? (
+                                'Typing...'
+                              ) : savedDraft ? (
+                                <>
+                                  <span className="font-semibold text-rose-500">Draft: </span>
+                                  <span>{savedDraft}</span>
+                                </>
+                              ) : conv.lastMessageSenderId === currentUser.uid &&
+                                conv.lastMessageText ? (
+                                `You: ${conv.lastMessageText}`
+                              ) : (
+                                conv.lastMessageText || 'Say hello'
+                              )}
+                            </p>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {convRestricted && (
+                                <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                  Restricted
+                                </span>
+                              )}
+                              {unread > 0 && (
+                                <span className="flex h-5 min-w-5 px-1.5 items-center justify-center rounded-full bg-[#155EEF] text-[10px] font-bold tabular-nums text-white">
+                                  {unread > 99 ? '99+' : unread}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </button>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={`Chat options for ${other.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenConvMenuId((prev) => (prev === conv.id ? null : conv.id));
+                        }}
+                        className="flex h-9 w-8 mr-1 shrink-0 items-center justify-center rounded-full text-[var(--ink-medium)] hover:bg-[var(--card-hover)] hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        <MoreVertical className="h-4 w-4" />
+                      </button>
+
+                      {menuOpen && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-3 top-12 z-30 min-w-[168px] rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1.5 shadow-xl text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePinConv(conv.id)}
+                            className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                          >
+                            {convPinned ? (
+                              <>
+                                <PinOff className="h-3.5 w-3.5 text-[#155EEF]" />
+                                <span>Unpin chat</span>
+                              </>
+                            ) : (
+                              <>
+                                <Pin className="h-3.5 w-3.5 text-[#155EEF]" />
+                                <span>Pin chat</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenConvMenuId(null);
+                              void toggleMuteConversation(conv.id, currentUser.uid, !convMuted).then(() =>
+                                showToast(convMuted ? 'Notifications unmuted.' : 'Conversation muted.')
+                              );
+                            }}
+                            className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                          >
+                            {convMuted ? (
+                              <>
+                                <Bell className="h-3.5 w-3.5" />
+                                <span>Unmute</span>
+                              </>
+                            ) : (
+                              <>
+                                <BellOff className="h-3.5 w-3.5" />
+                                <span>Mute</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleArchiveConv(conv.id)}
+                            className="w-full flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[var(--ink)] hover:bg-[var(--card-hover)] cursor-pointer"
+                          >
+                            {convArchived ? (
+                              <>
+                                <ArchiveRestore className="h-3.5 w-3.5 text-[#713BFF]" />
+                                <span>Unarchive</span>
+                              </>
+                            ) : (
+                              <>
+                                <Archive className="h-3.5 w-3.5" />
+                                <span>Archive</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -2689,14 +3132,36 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
 
               {/* Messages scroll area */}
               <div
+                ref={messagesScrollRef}
                 data-no-swipe="true"
                 onClick={() => setActiveActionMsgId(null)}
+                style={activeWallpaper.canvasStyle}
                 className={`flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-4 space-y-2 transition-colors ${activeTheme.threadBgClass}`}
               >
                 {messagesError && (
                   <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500 flex items-center gap-2">
                     <AlertCircle className="h-4 w-4 shrink-0" />
                     <span>{messagesError}</span>
+                  </div>
+                )}
+
+                {hasMoreHistory && !loadingMessages && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => void handleLoadOlderMessages()}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] hover:bg-[var(--card-hover)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--ink)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {loadingOlder ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Loading older messages…
+                        </>
+                      ) : (
+                        <span>Load older messages</span>
+                      )}
+                    </button>
                   </div>
                 )}
 
@@ -2859,12 +3324,24 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                             if (el) msgRefsMap.current.set(msg.id, el);
                             else msgRefsMap.current.delete(msg.id);
                           }}
+                          onClick={
+                            selectMode && !msg.unsent
+                              ? (e) => {
+                                  e.stopPropagation();
+                                  toggleMessageSelection(msg.id);
+                                }
+                              : undefined
+                          }
                           className={`flex flex-col ${isMine ? 'items-end' : 'items-start'} ${
                             isFirstInGroup ? 'mt-2.5' : 'mt-0.5'
+                          } ${selectMode && !msg.unsent ? 'cursor-pointer' : ''} ${
+                            selectedMsgIds.has(msg.id)
+                              ? 'rounded-2xl bg-[#155EEF]/10 px-1.5 py-0.5 -mx-1.5'
+                              : ''
                           }`}
                         >
                           <DmSwipeableMessage
-                            enabled={!msg.unsent && !isOtherBlocked}
+                            enabled={!selectMode && !msg.unsent && !isOtherBlocked}
                             onReply={() => {
                               setReplyTarget({
                                 messageId: msg.id,
@@ -2878,6 +3355,25 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                             className={`max-w-[85%] sm:max-w-[70%]`}
                           >
                             <div className={`group flex items-end gap-2 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}>
+                              {selectMode && !msg.unsent && (
+                                <button
+                                  type="button"
+                                  aria-label={
+                                    selectedMsgIds.has(msg.id) ? 'Deselect message' : 'Select message'
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleMessageSelection(msg.id);
+                                  }}
+                                  className="mb-1 shrink-0 text-[#155EEF] dark:text-[#00CFE8] cursor-pointer"
+                                >
+                                  {selectedMsgIds.has(msg.id) ? (
+                                    <CheckSquare className="h-4 w-4" />
+                                  ) : (
+                                    <Square className="h-4 w-4 text-[var(--ink-medium)]" />
+                                  )}
+                                </button>
+                              )}
                               {!isMine && (
                                 isLastInGroup ? (
                                   <img
@@ -3071,17 +3567,55 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                             </button>
                                           )}
 
-                                        {msg.text && (
-                                          <div
-                                            className={
-                                              isBigEmoji
-                                                ? 'text-4xl leading-none py-1'
-                                                : 'px-3.5 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-snug'
-                                            }
-                                          >
-                                            {msg.text}
-                                          </div>
-                                        )}
+                                        {msg.text && (() => {
+                                          const safeLinks = !isBigEmoji
+                                            ? extractSafeLinksFromText(msg.text)
+                                            : [];
+                                          return (
+                                            <>
+                                              <div
+                                                className={
+                                                  isBigEmoji
+                                                    ? 'text-4xl leading-none py-1'
+                                                    : 'px-3.5 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-snug'
+                                                }
+                                              >
+                                                {msg.text}
+                                              </div>
+                                              {safeLinks.length > 0 && (
+                                                <div className="px-2.5 pb-2 space-y-1.5">
+                                                  {safeLinks.map((lnk) => (
+                                                    <a
+                                                      key={lnk.href}
+                                                      href={lnk.href}
+                                                      target="_blank"
+                                                      rel="noopener noreferrer nofollow"
+                                                      onClick={(e) => e.stopPropagation()}
+                                                      className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] transition-colors ${
+                                                        isMine
+                                                          ? 'border-white/25 bg-black/15 text-white hover:bg-black/25'
+                                                          : 'border-[var(--border-subtle)] bg-[var(--bg)]/80 text-[var(--ink)] hover:bg-[var(--card-hover)]'
+                                                      }`}
+                                                    >
+                                                      <div className="min-w-0">
+                                                        <div className="font-bold truncate">
+                                                          {lnk.isVioLink ? 'VIO Streaming Link' : lnk.hostname}
+                                                        </div>
+                                                        <div className="truncate opacity-80">
+                                                          {lnk.hostname}
+                                                          {lnk.displayPath}
+                                                        </div>
+                                                      </div>
+                                                      <span className="shrink-0 font-semibold text-[10px] opacity-85">
+                                                        Open
+                                                      </span>
+                                                    </a>
+                                                  ))}
+                                                </div>
+                                              )}
+                                            </>
+                                          );
+                                        })()}
                                       </>
                                     )}
                                   </div>
@@ -3228,6 +3762,18 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 )}
                                 <button
                                   type="button"
+                                  title="Select messages"
+                                  onClick={() => {
+                                    setActiveActionMsgId(null);
+                                    setSelectMode(true);
+                                    setSelectedMsgIds(new Set([msg.id]));
+                                  }}
+                                  className="rounded-lg p-1.5 hover:bg-[var(--card-hover)] cursor-pointer"
+                                >
+                                  <CheckSquare className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
                                   title={msg.localStatus ? 'Remove queued message' : 'Delete for me'}
                                   onClick={() => {
                                     setActiveActionMsgId(null);
@@ -3296,12 +3842,29 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                             }`}
                           >
                             <span
-                              title={formatExactTimestamp(msg.createdAt)}
+                              title={
+                                msg.isEdited && msg.editedAt
+                                  ? `Sent ${formatExactTimestamp(msg.createdAt)} · Edited ${formatExactTimestamp(msg.editedAt)}`
+                                  : formatExactTimestamp(msg.createdAt)
+                              }
                               className="tabular-nums whitespace-nowrap"
                             >
                               {formatBubbleTime(msg.createdAt)}
                               {msg.isEdited ? ' · Edited' : ''}
                             </span>
+                            {editHistoryMap[msg.id]?.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedEditHistoryMsgId((prev) =>
+                                    prev === msg.id ? null : msg.id
+                                  )
+                                }
+                                className="text-[10px] font-semibold text-[#155EEF] dark:text-[#00CFE8] hover:underline cursor-pointer whitespace-nowrap"
+                              >
+                                {expandedEditHistoryMsgId === msg.id ? 'Hide edits' : 'History'}
+                              </button>
+                            )}
                             {msgExpiresAtMs && (
                               <span
                                 title={`Expires ${formatExactTimestamp(msgExpiresAtMs)}`}
@@ -3351,6 +3914,25 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                                 <Check className="h-3 w-3" /> Sent
                               </span>
                             )}
+                          </div>
+                        )}
+                        {expandedEditHistoryMsgId === msg.id && editHistoryMap[msg.id]?.length > 0 && (
+                          <div
+                            className={`mt-1 max-w-[260px] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-2.5 py-2 text-[10px] text-[var(--ink-medium)] space-y-1 ${
+                              !isMine ? 'ml-9' : ''
+                            }`}
+                          >
+                            <div className="font-semibold text-[var(--ink)]">
+                              Previous versions (this device)
+                            </div>
+                            {[...editHistoryMap[msg.id]].reverse().map((entry, idx) => (
+                              <div key={`${entry.editedAt}_${idx}`} className="border-t border-[var(--border-subtle)]/60 pt-1">
+                                <div className="text-[var(--ink)] break-words">{entry.text}</div>
+                                <div className="text-[9px] tabular-nums opacity-75">
+                                  {formatExactTimestamp(entry.editedAt)}
+                                </div>
+                              </div>
+                            ))}
                           </div>
                         )}
                       </div>
@@ -3466,8 +4048,97 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                 </div>
               )}
 
-              {/* Blocked state OR Composer */}
-              {isOtherBlocked ? (
+              {/* Multi-select action bar OR Blocked state OR Composer */}
+              {selectMode ? (
+                <div className="px-3 sm:px-4 py-2.5 border-t border-[#155EEF]/30 bg-[var(--surface-elevated)] flex flex-wrap items-center justify-between gap-2 text-xs pb-[max(0.6rem,env(safe-area-inset-bottom))]">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={exitSelectMode}
+                      aria-label="Cancel selection"
+                      className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-[var(--card-hover)] text-[var(--ink)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                    <span className="font-bold text-[var(--ink)] tabular-nums">
+                      {selectedMessagesList.length} selected
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={selectedMessagesList.length === 0}
+                      onClick={() => {
+                        const text = formatSelectedMessagesForCopy(
+                          selectedMessagesList,
+                          currentUser.uid,
+                          otherParticipant.name
+                        );
+                        if (text) void handleCopyText(text);
+                        exitSelectMode();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-3 py-1.5 font-semibold text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> Copy
+                    </button>
+                    {selectedMessagesList.length === 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForwardingMsg(selectedMessagesList[0]);
+                          setForwardSearch('');
+                          exitSelectMode();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-3 py-1.5 font-semibold text-[var(--ink)] cursor-pointer"
+                      >
+                        <Forward className="h-3.5 w-3.5" /> Forward
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={selectedMessagesList.length === 0}
+                      onClick={() => {
+                        const targets = [...selectedMessagesList];
+                        exitSelectMode();
+                        void Promise.allSettled(
+                          targets.map((m) =>
+                            m.localStatus && m.clientId
+                              ? Promise.resolve(removeDmOutboxItem(currentUser.uid, m.clientId))
+                              : deleteMessageForMe(selectedConv.id, m.id, currentUser.uid)
+                          )
+                        ).then(() => {
+                          showToast(`Deleted ${targets.length} message(s) for you.`);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full bg-[var(--surface)] border border-[var(--border-subtle)] px-3 py-1.5 font-semibold text-[var(--ink)] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Delete for me
+                    </button>
+                    {canBulkUnsend && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targets = [...selectedMessagesList];
+                          exitSelectMode();
+                          void Promise.allSettled(
+                            targets.map((m) => unsendDmMessage(selectedConv, m, currentUser.uid))
+                          ).then((results) => {
+                            const okCount = results.filter((r) => r.status === 'fulfilled').length;
+                            showToast(
+                              okCount === targets.length
+                                ? `Unsent ${okCount} message(s) for everyone.`
+                                : `Unsent ${okCount} of ${targets.length} message(s).`
+                            );
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-rose-600 hover:bg-rose-700 px-3 py-1.5 font-semibold text-white cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Unsend
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : isOtherBlocked ? (
                 <div className="px-4 py-4 border-t border-[var(--border-subtle)] bg-[var(--surface)] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
                   <span className="text-[var(--ink-medium)]">
                     You blocked <strong>{otherParticipant.name}</strong>. Unblock to resume messaging.
@@ -3540,61 +4211,189 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                     </div>
                   )}
 
-                  {/* Emoji & Stickers picker */}
+                  {/* Emoji search, Stickers (with recent), & Safe GIFs picker */}
                   {showEmojiPicker && (
-                    <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-2 space-y-2">
-                      <div className="flex gap-1 border-b border-[var(--border-subtle)] pb-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setEmojiTab('emoji')}
-                          className={`rounded-full px-3 py-1 text-[11px] font-bold cursor-pointer ${
-                            emojiTab === 'emoji'
-                              ? 'bg-[#155EEF]/15 text-[#155EEF] dark:text-[#00CFE8]'
-                              : 'text-[var(--ink-medium)] hover:text-[var(--ink)]'
-                          }`}
-                        >
-                          Emoji
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEmojiTab('stickers')}
-                          className={`rounded-full px-3 py-1 text-[11px] font-bold cursor-pointer ${
-                            emojiTab === 'stickers'
-                              ? 'bg-[#713BFF]/15 text-[#713BFF] dark:text-[#00CFE8]'
-                              : 'text-[var(--ink-medium)] hover:text-[var(--ink)]'
-                          }`}
-                        >
-                          Stickers
-                        </button>
-                      </div>
-                      {emojiTab === 'emoji' ? (
-                        <div className="grid grid-cols-8 gap-1">
-                          {DM_EMOJI_PICKER_LIST.map((emoji) => (
+                    <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                        <div className="flex gap-1">
+                          {(
+                            [
+                              { id: 'emoji', label: 'Emoji' },
+                              { id: 'stickers', label: 'Stickers' },
+                              { id: 'gifs', label: 'GIFs' },
+                            ] as const
+                          ).map((t) => (
                             <button
-                              key={emoji}
+                              key={t.id}
                               type="button"
-                              onClick={() => setDraft((prev) => (prev + emoji).slice(0, DM_MAX_TEXT_LENGTH))}
-                              className="h-8 rounded-lg text-lg hover:bg-[var(--card-hover)] cursor-pointer"
+                              onClick={() => setEmojiTab(t.id)}
+                              className={`rounded-full px-3 py-1 text-[11px] font-bold cursor-pointer ${
+                                emojiTab === t.id
+                                  ? t.id === 'stickers'
+                                    ? 'bg-[#713BFF]/15 text-[#713BFF] dark:text-[#00CFE8]'
+                                    : 'bg-[#155EEF]/15 text-[#155EEF] dark:text-[#00CFE8]'
+                                  : 'text-[var(--ink-medium)] hover:text-[var(--ink)]'
+                              }`}
                             >
-                              {emoji}
+                              {t.label}
                             </button>
                           ))}
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowEmojiPicker(false)}
+                          aria-label="Close picker"
+                          className="p-1 text-[var(--ink-medium)] hover:text-[var(--ink)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {emojiTab === 'emoji' ? (
+                        <div className="space-y-2">
+                          <div className="relative">
+                            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-medium)]" />
+                            <input
+                              type="text"
+                              value={emojiSearch}
+                              onChange={(e) => setEmojiSearch(e.target.value)}
+                              placeholder="Search emojis (e.g. fire, love, laugh)"
+                              className="w-full h-8 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] pl-8 pr-3 text-[12px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none focus:ring-1 focus:ring-[#155EEF]/50"
+                            />
+                          </div>
+                          {filteredEmojis.length === 0 ? (
+                            <p className="py-3 text-center text-[11px] text-[var(--ink-medium)]">
+                              No emojis match &ldquo;{emojiSearch}&rdquo;.
+                            </p>
+                          ) : (
+                            <div className="grid grid-cols-8 gap-1 max-h-36 overflow-y-auto">
+                              {filteredEmojis.map((item) => (
+                                <button
+                                  key={item.emoji}
+                                  type="button"
+                                  onClick={() =>
+                                    setDraft((prev) => (prev + item.emoji).slice(0, DM_MAX_TEXT_LENGTH))
+                                  }
+                                  title={item.keywords}
+                                  className="h-8 rounded-lg text-lg hover:bg-[var(--card-hover)] cursor-pointer"
+                                >
+                                  {item.emoji}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : emojiTab === 'stickers' ? (
+                        <div className="space-y-2">
+                          {recentStickers.length > 0 && (
+                            <div className="space-y-1">
+                              <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--ink-medium)] px-1">
+                                Recently used
+                              </div>
+                              <div className="grid grid-cols-8 gap-1">
+                                {recentStickers.map((sticker) => (
+                                  <button
+                                    key={`recent_${sticker}`}
+                                    type="button"
+                                    onClick={() => {
+                                      setRecentStickers(recordRecentSticker(currentUser.uid, sticker));
+                                      setShowEmojiPicker(false);
+                                      void executeSend({ type: 'text', text: sticker });
+                                    }}
+                                    className="h-9 rounded-xl text-xl bg-[var(--bg)] hover:bg-[var(--card-hover)] transition-transform hover:scale-110 cursor-pointer"
+                                  >
+                                    {sticker}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          <div className="grid grid-cols-8 gap-1">
+                            {DM_STICKER_LIST.map((sticker) => (
+                              <button
+                                key={sticker}
+                                type="button"
+                                onClick={() => {
+                                  setRecentStickers(recordRecentSticker(currentUser.uid, sticker));
+                                  setShowEmojiPicker(false);
+                                  void executeSend({ type: 'text', text: sticker });
+                                }}
+                                className="h-10 rounded-xl text-2xl hover:bg-[var(--card-hover)] transition-transform hover:scale-110 cursor-pointer"
+                              >
+                                {sticker}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       ) : (
-                        <div className="grid grid-cols-8 gap-1">
-                          {DM_STICKER_LIST.map((sticker) => (
-                            <button
-                              key={sticker}
-                              type="button"
-                              onClick={() => {
-                                setShowEmojiPicker(false);
-                                void executeSend({ type: 'text', text: sticker });
+                        <div className="space-y-2 text-xs">
+                          <div className="relative">
+                            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-medium)]" />
+                            <input
+                              type="text"
+                              value={gifSearchInput}
+                              onChange={(e) => setGifSearchInput(e.target.value)}
+                              placeholder="Search GIFs..."
+                              className="w-full h-8 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] pl-8 pr-3 text-[12px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none focus:ring-1 focus:ring-[#155EEF]/50"
+                            />
+                          </div>
+                          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-[var(--ink)] leading-snug">
+                            External GIF search service is not connected on this free build (no
+                            paid or unapproved third-party GIF APIs enabled). You can still preview
+                            and send any safe <strong>https://</strong> .gif link below.
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="url"
+                              value={gifUrlInput}
+                              onChange={(e) => {
+                                setGifUrlInput(e.target.value);
+                                setGifPreviewError(null);
                               }}
-                              className="h-10 rounded-xl text-2xl hover:bg-[var(--card-hover)] transition-transform hover:scale-110 cursor-pointer"
+                              placeholder="https://example.com/reaction.gif"
+                              className="flex-1 min-w-0 h-8 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] px-2.5 text-[12px] text-[var(--ink)] placeholder:text-[var(--ink-medium)] focus:outline-none focus:ring-1 focus:ring-[#155EEF]/50"
+                            />
+                            <button
+                              type="button"
+                              disabled={!gifValidation?.ok || Boolean(gifPreviewError)}
+                              onClick={() => {
+                                if (!gifValidation?.ok) return;
+                                setShowEmojiPicker(false);
+                                setGifUrlInput('');
+                                setGifPreviewError(null);
+                                void executeSend({
+                                  type: 'image',
+                                  text: '',
+                                  mediaUrl: gifValidation.url,
+                                  mediaMimeType: 'image/gif',
+                                  mediaName: 'animation.gif',
+                                });
+                              }}
+                              className="h-8 shrink-0 rounded-xl bg-[#155EEF] hover:bg-[#1049C6] px-3 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
                             >
-                              {sticker}
+                              Send GIF
                             </button>
-                          ))}
+                          </div>
+                          {gifValidation && !gifValidation.ok && (
+                            <p className="text-[11px] text-rose-500">{gifValidation.error}</p>
+                          )}
+                          {gifValidation?.ok && !gifPreviewError && (
+                            <div className="flex justify-center rounded-xl bg-[var(--bg)] p-2 border border-[var(--border-subtle)]">
+                              <img
+                                src={gifValidation.url}
+                                alt="GIF preview"
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setGifPreviewError('Could not load GIF preview from that URL.')
+                                }
+                                className="max-h-28 rounded-lg object-contain"
+                              />
+                            </div>
+                          )}
+                          {gifPreviewError && (
+                            <p className="text-[11px] text-rose-500">{gifPreviewError}</p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -4087,6 +4886,18 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
             .then(() => showToast(`${name} unrestricted.`))
             .catch(() => showToast(`${name} unrestricted on this device.`));
         }}
+        callPrivacy={callPrivacy}
+        onChangeCallPrivacy={(next) => {
+          const saved = saveCallPrivacySetting(currentUser.uid, next);
+          setCallPrivacy(saved);
+          showToast(
+            saved === 'none'
+              ? 'Incoming calls silenced on this device.'
+              : saved === 'following'
+              ? 'Call preference saved on this device.'
+              : 'Call preference updated.'
+          );
+        }}
         saving={savingPrivacy}
         onChange={setPrivacyDraft}
         onClose={() => setPrivacyModalOpen(false)}
@@ -4199,7 +5010,22 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           canCall={Boolean(onStartCall && isOnline && !isOtherBlocked && !isIncomingRequest)}
           themeId={chatThemeId}
           customThemeColor={customThemeColor}
+          wallpaperId={chatWallpaperId}
+          onSelectWallpaper={(nextWp) => {
+            const saved = saveChatWallpaperId(currentUser.uid, selectedConv.id, nextWp);
+            setChatWallpaperId(saved);
+            showToast('Updated chat wallpaper (this device).');
+          }}
           disappearingMode={disappearingMode}
+          perChatPrivacy={perChatPrivacy}
+          onChangePerChatPrivacy={(next) => {
+            const saved = savePerChatPrivacy(currentUser.uid, selectedConv.id, next);
+            setPerChatPrivacy(saved);
+            if (saved.hideTyping) {
+              void setTypingStatus(selectedConv.id, currentUser.uid, false);
+            }
+            showToast('Updated privacy for this chat (device-local).');
+          }}
           messages={combinedMessages}
           pinnedMessages={pinnedMessages}
           onSelectTheme={handleSelectTheme}
@@ -4212,6 +5038,18 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
           onViewProfile={() => {
             if (otherParticipant.channelId) onOpenChannel(otherParticipant.channelId);
           }}
+          isFollowing={
+            otherParticipant.channelId
+              ? Boolean(channels[otherParticipant.channelId]?.isFollowing)
+              : false
+          }
+          onToggleFollow={
+            onToggleFollow &&
+            otherParticipant.channelId &&
+            channels[otherParticipant.channelId]
+              ? () => onToggleFollow(otherParticipant.channelId!)
+              : undefined
+          }
           onStartSearch={() => setInChatSearchOpen(true)}
           onToggleMute={() => {
             void toggleMuteConversation(selectedConv.id, currentUser.uid, !isMuted).then(() =>
@@ -4404,13 +5242,13 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
               {conversations
                 .filter((c) => {
                   if (c.hiddenFor?.includes(currentUser.uid)) return false;
-                  const other = getParticipantOtherThan(c, currentUser.uid);
+                  const other = resolveLiveParticipantProfile(c, currentUser.uid, channels);
                   if (!other || blockedUserIds.has(other.uid)) return false;
                   const q = forwardSearch.trim().toLowerCase();
                   return !q || other.name.toLowerCase().includes(q) || other.handle.toLowerCase().includes(q);
                 })
                 .map((c) => {
-                  const other = getParticipantOtherThan(c, currentUser.uid)!;
+                  const other = resolveLiveParticipantProfile(c, currentUser.uid, channels)!;
                   const sending = forwardingToConvId === c.id;
                   return (
                     <div key={c.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
@@ -4418,6 +5256,7 @@ export const DirectMessagesView: React.FC<DirectMessagesViewProps> = ({
                         <img
                           src={other.avatar || DEFAULT_AVATAR_URL}
                           alt={other.name}
+                          referrerPolicy="no-referrer"
                           className="h-10 w-10 rounded-full object-cover bg-[var(--thumb-bg)]"
                         />
                         <div className="min-w-0">

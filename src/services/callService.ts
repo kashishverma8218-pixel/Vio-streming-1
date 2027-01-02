@@ -34,9 +34,13 @@ import {
   generateCallId,
   getCallErrorMessage,
   isCallStale,
+  isCallerFollowedByUser,
   isTerminalCallStatus,
   isValidCallTransition,
+  isValidIceCandidatePayload,
+  isValidSdpDescription,
   shouldSurfaceIncomingCall,
+  validateIceServers,
 } from './callHelpers';
 
 export {
@@ -46,9 +50,13 @@ export {
   generateCallId,
   getCallErrorMessage,
   isCallStale,
+  isCallerFollowedByUser,
   isTerminalCallStatus,
   isValidCallTransition,
+  isValidIceCandidatePayload,
+  isValidSdpDescription,
   shouldSurfaceIncomingCall,
+  validateIceServers,
 };
 
 /**
@@ -74,11 +82,12 @@ export async function fetchIceServers(): Promise<IceServerConfigResponse> {
     const res = await fetch(resolveApiUrl('/api/rtc/ice-servers'), { headers });
     if (!res.ok) return fallback;
     const data = (await res.json()) as Partial<IceServerConfigResponse>;
-    if (!Array.isArray(data.iceServers) || data.iceServers.length === 0) return fallback;
+    const safeServers = validateIceServers(data.iceServers);
+    if (safeServers.length === 0) return fallback;
     return {
-      iceServers: data.iceServers,
+      iceServers: safeServers,
       turnConfigured: Boolean(data.turnConfigured),
-      ttlSeconds: typeof data.ttlSeconds === 'number' ? data.ttlSeconds : 3600,
+      ttlSeconds: typeof data.ttlSeconds === 'number' && data.ttlSeconds >= 60 ? Math.min(86400, data.ttlSeconds) : 3600,
     };
   } catch {
     return fallback;
@@ -390,6 +399,10 @@ export class WebRtcCallController {
       throw new Error('Call cancelled.');
     }
 
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((t) => t.stop());
+      this.localStream = null;
+    }
     this.localStream = local;
     this.remoteStream = new MediaStream();
     this.callbacks.onLocalStream(local);
@@ -553,6 +566,9 @@ export class WebRtcCallController {
     if (!this.pc || this.disposed || this.pc.signalingState === 'closed') {
       throw new Error('Peer connection not initialized.');
     }
+    if (!isValidSdpDescription(remoteOffer, 'offer')) {
+      throw new Error('Received an invalid call offer.');
+    }
     await this.pc.setRemoteDescription(new RTCSessionDescription(remoteOffer));
     await this.flushPendingCandidates();
     const answer = await this.pc.createAnswer();
@@ -563,14 +579,20 @@ export class WebRtcCallController {
   async applyRemoteAnswer(remoteAnswer: RTCSessionDescriptionInit): Promise<void> {
     if (!this.pc || this.disposed || this.pc.signalingState === 'closed') return;
     if (this.pc.currentRemoteDescription) return;
+    if (!isValidSdpDescription(remoteAnswer, 'answer')) {
+      throw new Error('Received an invalid call answer.');
+    }
     await this.pc.setRemoteDescription(new RTCSessionDescription(remoteAnswer));
     await this.flushPendingCandidates();
   }
 
   async addRemoteIceCandidate(candidate: RTCIceCandidateInit): Promise<void> {
     if (this.disposed || !this.pc || this.pc.signalingState === 'closed') return;
+    if (!isValidIceCandidatePayload(candidate)) return;
     if (!this.pc.remoteDescription) {
-      this.pendingCandidates.push(candidate);
+      if (this.pendingCandidates.length < CALL_MAX_ICE_CANDIDATES) {
+        this.pendingCandidates.push(candidate);
+      }
       return;
     }
     try {
